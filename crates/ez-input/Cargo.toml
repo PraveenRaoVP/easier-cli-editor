@@ -1,0 +1,9 @@
+[package]
+name = "ez-input"
+description = "Interaction engines (Vim modal and standard) for the ez editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ez-core.workspace = true

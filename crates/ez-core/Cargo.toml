@@ -1,0 +1,10 @@
+[package]
+name = "ez-core"
+description = "UI-independent document model for the ez editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ropey.workspace = true
+regex.workspace = true
