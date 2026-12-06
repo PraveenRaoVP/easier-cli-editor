@@ -60,6 +60,7 @@ Requirements to build from source: **Rust >= 1.85** (edition 2024) and a **C com
 make doctor                         # verify toolchain & optional runtime tools
 make                                # build release binary at target/release/ez
 make install                        # install `ez` to ~/.local/bin (override with PREFIX=/usr/local)
+make update                         # pull latest changes (fast-forward) and reinstall `ez`
 ./install.sh                        # one-step check + release build + install
 ```
 

@@ -10,7 +10,7 @@ TARGET_TAG := $(if $(HOST_TRIPLE),$(HOST_TRIPLE),$(shell uname -s | tr '[:upper:
 DIST_DIR := dist
 PKG_NAME := $(BIN_NAME)-$(VERSION)-$(TARGET_TAG)
 
-.PHONY: all build debug release install uninstall test check fmt clippy doctor dist clean run help
+.PHONY: all build debug release install uninstall update test check fmt clippy doctor dist clean run help
 
 all: release
 
@@ -20,6 +20,7 @@ help:
 	@printf "  make debug             Build debug binary (%s)\n" "$(DEBUG_BIN)"
 	@printf "  make install           Build release and install to %s/bin/%s\n" "$(PREFIX)" "$(BIN_NAME)"
 	@printf "  make uninstall         Remove %s/bin/%s\n" "$(PREFIX)" "$(BIN_NAME)"
+	@printf "  make update            Pull latest changes and reinstall %s\n" "$(BIN_NAME)"
 	@printf "  make dist              Create portable tarball in %s/\n" "$(DIST_DIR)"
 	@printf "  make test              Run workspace tests\n"
 	@printf "  make check             Run fmt --check, clippy, and tests\n"
@@ -49,6 +50,16 @@ install: release
 
 uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/$(BIN_NAME)"
+
+update:
+	@if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+		printf "Error: make update must be run inside a git clone.\n" >&2; \
+		exit 1; \
+	fi
+	@printf "Updating %s (current: %s @ %s)...\n" "$(BIN_NAME)" "$(VERSION)" "$$(git rev-parse --short HEAD)"
+	git pull --ff-only
+	$(MAKE) install PREFIX="$(PREFIX)" DESTDIR="$(DESTDIR)"
+	@printf "Updated %s to %s @ %s\n" "$(BIN_NAME)" "$$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)" "$$(git rev-parse --short HEAD)"
 
 test:
 	$(CARGO) test --workspace --locked
