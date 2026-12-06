@@ -101,9 +101,16 @@ impl LineInput {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinderMode {
+    Workspace,
+    Browse(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub enum PickAction {
     OpenFile(PathBuf),
+    BrowseDir(PathBuf),
     RunCommand(String),
     /// Put this text in the command line for the user to complete.
     FillCommand(String),
@@ -137,6 +144,7 @@ pub struct Picker {
     pub filtered: Vec<FuzzyMatch>,
     pub selected: usize,
     pub scroll: usize,
+    pub finder: Option<FinderMode>,
     fuzzy: Fuzzy,
 }
 
@@ -149,6 +157,7 @@ impl Picker {
             filtered: Vec::new(),
             selected: 0,
             scroll: 0,
+            finder: None,
             fuzzy: if paths { Fuzzy::for_paths() } else { Fuzzy::new() },
         };
         p.refilter();

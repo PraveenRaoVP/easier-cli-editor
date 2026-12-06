@@ -14,7 +14,7 @@ Close this tab with `:q`. Switch interaction mode any time with **F2**,
 | Key | Action |
 |-----|--------|
 | F1 / Ctrl+Shift+P | Command palette |
-| Ctrl-P | Fuzzy file finder (Ctrl-V in the list opens in a split) |
+| Ctrl-P | File finder dialog (`Ctrl-B` switches between workspace search and folder browser; `Ctrl-V` opens in a split) |
 | F2 | Cycle interaction mode |
 | Alt-E | Show / focus / hide the explorer |
 | Alt-W | Close tab |
@@ -98,7 +98,7 @@ Click the `▸` marker in the gutter to toggle. `j`/`k` skip closed folds.
 | Ctrl-/ | Toggle line comments (line or selection) |
 | Ctrl-Left / Ctrl-Right | Word left / right (add Shift to select) |
 | Home | Toggle first non-blank / line start |
-| Ctrl-W / Ctrl-N / Ctrl-Q | Close tab / new file / quit |
+| Ctrl-O / Ctrl-W / Ctrl-N / Ctrl-Q | File finder / close tab / new file / quit |
 
 ## Explorer (when focused)
 
@@ -196,7 +196,7 @@ Enter on the last field or Ctrl-S creates. Afterwards open the project, optional
 | `:w [path]` `:wa` `:saveas path` | Save |
 | `:q[!]` `:qa[!]` `:wq` `:x` `:xa` | Close tab / quit |
 | `:e path` `:e!` `:enew` | Open / reload / new |
-| `:open [query]` | Fuzzy-find a file |
+| `:open [query]` `:browse [path]` | File finder (fuzzy search / folder browser) |
 | `:vs [path]` `:sp [path]` `:vnew` `:new` `:only` `:close` | Splits and tabs |
 | `:bn` `:bp` `:ls` | Tabs and buffers |
 | `:[range]s/pat/rep/[gI]` | Regex substitute (`%` = whole file, `'<,'>` = selection) |

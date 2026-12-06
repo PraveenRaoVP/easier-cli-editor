@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use similar::{Algorithm, DiffOp, capture_diff_slices};
+
 use crate::{DiffLine, FileDiff, Hunk, LineKind};
 
 #[derive(Default)]
@@ -21,7 +23,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn finish(self) -> Option<FileDiff> {
+    fn finish(mut self) -> Option<FileDiff> {
         let new = self.rename_to.or(if self.plus_null { None } else { self.plus }).or(self.git_b);
         let old = self.rename_from.or(if self.minus_null { None } else { self.minus }).or(self.git_a);
         let deleted = self.deleted_file || self.plus_null;
@@ -31,6 +33,9 @@ impl Pending {
             (Some(o), Some(n)) if o != n && !deleted && !created => Some(PathBuf::from(o)),
             _ => None,
         };
+        for hunk in &mut self.hunks {
+            compute_inline_diffs(&mut hunk.lines);
+        }
         let added = self.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Added).count();
         let removed = self.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Removed).count();
         Some(FileDiff { path: PathBuf::from(path), old_path, binary: self.binary, hunks: self.hunks, added, removed })
@@ -95,6 +100,7 @@ pub fn parse_unified_diff(text: &str) -> Vec<FileDiff> {
                         old_line: o,
                         new_line: n,
                         no_newline: false,
+                        inline: Vec::new(),
                     });
                     continue;
                 }
@@ -368,6 +374,160 @@ pub(crate) fn build_patch(
     Some(out)
 }
 
+/// Compute inline changed char ranges for paired Removed/Added blocks in a hunk.
+fn compute_inline_diffs(lines: &mut [DiffLine]) {
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != LineKind::Removed {
+            i += 1;
+            continue;
+        }
+        let r_start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Removed {
+            i += 1;
+        }
+        let r_end = i;
+        let a_start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Added {
+            i += 1;
+        }
+        let a_end = i;
+        let r_len = r_end - r_start;
+        let a_len = a_end - a_start;
+        if a_len == 0 {
+            continue;
+        }
+        if r_len == a_len {
+            for k in 0..r_len {
+                let (old_r, new_r) = inline_pair_diff(&lines[r_start + k].text, &lines[a_start + k].text);
+                lines[r_start + k].inline = old_r;
+                lines[a_start + k].inline = new_r;
+            }
+        } else if r_len.max(a_len) <= 8 {
+            // Pair each removed line with the first unused similar added line in order.
+            let mut next_a = a_start;
+            for r in r_start..r_end {
+                for a in next_a..a_end {
+                    let (old_r, new_r) = inline_pair_diff(&lines[r].text, &lines[a].text);
+                    if !old_r.is_empty() || !new_r.is_empty() {
+                        lines[r].inline = old_r;
+                        lines[a].inline = new_r;
+                        next_a = a + 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Token<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+fn tokenize_for_diff(s: &str) -> Vec<Token<'_>> {
+    let mut tokens = Vec::new();
+    let mut chars = s.char_indices().enumerate().peekable();
+    while let Some((ci, (bi, ch))) = chars.next() {
+        if ch.is_alphanumeric() || ch == '_' {
+            let mut end_ci = ci + 1;
+            let mut end_bi = bi + ch.len_utf8();
+            while let Some(&(nci, (nbi, nch))) = chars.peek() {
+                if nch.is_alphanumeric() || nch == '_' {
+                    end_ci = nci + 1;
+                    end_bi = nbi + nch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(Token { start: ci, end: end_ci, text: &s[bi..end_bi] });
+        } else if ch.is_whitespace() {
+            let mut end_ci = ci + 1;
+            let mut end_bi = bi + ch.len_utf8();
+            while let Some(&(nci, (nbi, nch))) = chars.peek() {
+                if nch.is_whitespace() {
+                    end_ci = nci + 1;
+                    end_bi = nbi + nch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(Token { start: ci, end: end_ci, text: &s[bi..end_bi] });
+        } else {
+            tokens.push(Token { start: ci, end: ci + 1, text: &s[bi..bi + ch.len_utf8()] });
+        }
+    }
+    tokens
+}
+
+fn push_merged(out: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.1 == start
+    {
+        last.1 = end;
+    } else {
+        out.push((start, end));
+    }
+}
+
+type InlineRanges = Vec<(usize, usize)>;
+
+fn inline_pair_diff(old: &str, new: &str) -> (InlineRanges, InlineRanges) {
+    if old == new || old.chars().count() > 2000 || new.chars().count() > 2000 {
+        return (Vec::new(), Vec::new());
+    }
+    let old_toks = tokenize_for_diff(old);
+    let new_toks = tokenize_for_diff(new);
+    let old_strs: Vec<&str> = old_toks.iter().map(|t| t.text).collect();
+    let new_strs: Vec<&str> = new_toks.iter().map(|t| t.text).collect();
+    let ops = capture_diff_slices(Algorithm::Myers, &old_strs, &new_strs);
+
+    let old_len = old_toks.last().map_or(0, |t| t.end);
+    let new_len = new_toks.last().map_or(0, |t| t.end);
+    let mut equal_chars = 0usize;
+    let mut old_ranges = Vec::new();
+    let mut new_ranges = Vec::new();
+    for op in ops {
+        match op {
+            DiffOp::Equal { old_index, len, .. } => {
+                for t in &old_toks[old_index..old_index + len] {
+                    equal_chars += t.end - t.start;
+                }
+            }
+            DiffOp::Delete { old_index, old_len, .. } => {
+                for t in &old_toks[old_index..old_index + old_len] {
+                    push_merged(&mut old_ranges, t.start, t.end);
+                }
+            }
+            DiffOp::Insert { new_index, new_len, .. } => {
+                for t in &new_toks[new_index..new_index + new_len] {
+                    push_merged(&mut new_ranges, t.start, t.end);
+                }
+            }
+            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                for t in &old_toks[old_index..old_index + old_len] {
+                    push_merged(&mut old_ranges, t.start, t.end);
+                }
+                for t in &new_toks[new_index..new_index + new_len] {
+                    push_merged(&mut new_ranges, t.start, t.end);
+                }
+            }
+        }
+    }
+    let max_len = old_len.max(new_len);
+    if max_len == 0 || equal_chars == 0 || equal_chars * 3 < max_len {
+        return (Vec::new(), Vec::new());
+    }
+    (old_ranges, new_ranges)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +629,32 @@ new file mode 100644
         let q = quote_path("a/x\"y\tz");
         assert_eq!(unquote(&q), "a/x\"y\tz");
         assert_eq!(unquote("\"\\303\\251\""), "é");
+    }
+
+    #[test]
+    fn inline_diff_highlights_exact_changes() {
+        let slice_ranges = |s: &str, ranges: &[(usize, usize)]| -> Vec<String> {
+            let chars: Vec<char> = s.chars().collect();
+            ranges.iter().map(|&(a, b)| chars[a..b].iter().collect()).collect()
+        };
+        let raw = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            "-use crate::{HIGHLIGHT_NAMES, Span};\n",
+            "+use crate::{HIGHLIGHT_NAMES, Span, SyntaxError};\n",
+            "-let count = old_val + 1;\n",
+            "+let count = new_val + 1;\n",
+            "-completely_different_line();\n",
+            "+struct BrandNew {}\n",
+        );
+        let d = parse_unified_diff(raw);
+        let lines = &d[0].hunks[0].lines;
+        assert!(lines[0].inline.is_empty());
+        assert_eq!(slice_ranges(&lines[1].text, &lines[1].inline), vec![", SyntaxError"]);
+        assert_eq!(slice_ranges(&lines[2].text, &lines[2].inline), vec!["old_val"]);
+        assert_eq!(slice_ranges(&lines[3].text, &lines[3].inline), vec!["new_val"]);
+        assert!(lines[4].inline.is_empty());
+        assert!(lines[5].inline.is_empty());
     }
 }

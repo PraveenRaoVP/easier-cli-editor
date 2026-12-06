@@ -107,6 +107,10 @@ impl LspState {
         !self.running.is_empty()
     }
 
+    pub fn is_doc_server_running(&self, path: &Path) -> bool {
+        self.manager.as_ref().is_some_and(|m| m.is_doc_server_running(path))
+    }
+
     pub fn wants_wakeup(&self) -> bool {
         self.last_deferred.is_some() || self.extras_due
     }
@@ -680,11 +684,67 @@ impl App {
         n
     }
 
+    /// Whether an active LSP server handles diagnostics for `doc`.
+    pub fn has_lsp_diagnostics(&self, doc: &ez_core::Document) -> bool {
+        doc.path().is_some_and(|p| self.lsp.is_doc_server_running(p) || self.lsp.diagnostics.contains_key(p))
+    }
+
+    /// Tree-sitter syntax errors for `doc_id` when no LSP server handles it.
+    pub fn doc_syntax_diagnostics(&self, doc_id: DocId) -> Vec<(usize, usize, Diagnostic)> {
+        let Some(doc) = self.editor.docs.get(&doc_id) else { return Vec::new() };
+        if doc.language.is_none() || self.has_lsp_diagnostics(doc) {
+            return Vec::new();
+        }
+        if doc
+            .path()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jsonc" | "json5"))
+        {
+            return Vec::new();
+        }
+        let rope = doc.rope();
+        self.syntax
+            .errors(doc_id.0, doc.len_chars())
+            .into_iter()
+            .map(|err| {
+                let sl = rope.char_to_line(err.start);
+                let sc = err.start - rope.line_to_char(sl);
+                let el = rope.char_to_line(err.end);
+                let ec = err.end - rope.line_to_char(el);
+                let diag = Diagnostic {
+                    range: ez_lsp::LspRange {
+                        start: LspPosition { line: sl as u32, character: sc as u32 },
+                        end: LspPosition { line: el as u32, character: ec as u32 },
+                    },
+                    severity: ez_lsp::Severity::Error,
+                    message: err.message,
+                    source: Some("syntax".into()),
+                    code: None,
+                };
+                (err.start, err.end, diag)
+            })
+            .collect()
+    }
+
+    /// Total `(errors, warnings)` across LSP and tree-sitter syntax checks.
+    pub fn diag_counts(&self) -> (usize, usize) {
+        let (mut e, w) = self.lsp.counts();
+        for doc in self.editor.docs.values() {
+            if !self.has_lsp_diagnostics(doc) {
+                e += self.doc_syntax_diagnostics(doc.id).len();
+            }
+        }
+        (e, w)
+    }
+
     /// Diagnostics of a document as char ranges, most severe last (so they paint on top).
     pub fn doc_diagnostics(&self, doc_id: DocId) -> Vec<(usize, usize, Diagnostic)> {
         let Some(doc) = self.editor.docs.get(&doc_id) else { return Vec::new() };
-        let Some(path) = doc.path() else { return Vec::new() };
-        let Some(diags) = self.lsp.diagnostics.get(path) else { return Vec::new() };
+        let Some(path) = doc.path() else { return self.doc_syntax_diagnostics(doc_id) };
+        let Some(diags) = self.lsp.diagnostics.get(path) else {
+            return if self.lsp.is_doc_server_running(path) { Vec::new() } else { self.doc_syntax_diagnostics(doc_id) };
+        };
         let enc = self.lsp.manager.as_ref().map(|m| m.encoding_for(path)).unwrap_or(ez_lsp::PositionEncoding::Utf16);
         let rope = doc.rope();
         let mut v: Vec<(usize, usize, Diagnostic)> = diags

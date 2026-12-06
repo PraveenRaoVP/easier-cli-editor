@@ -407,6 +407,26 @@ fn matches_tree_sitter_highlight() {
     }
 }
 
+#[test]
+fn syntax_errors_detect_and_clear() {
+    let mut eng = SyntaxEngine::new();
+    let bad = Rope::from_str("fn main() {\n    let x = ;\n}\n");
+    wait_spans(&mut eng, 1, 0, "rust", &bad);
+    let errs = eng.errors(1, bad.len_chars());
+    assert!(!errs.is_empty(), "expected syntax error in broken rust");
+    let fixed = Rope::from_str("fn main() {\n    let x = 1;\n}\n");
+    wait_spans(&mut eng, 1, 1, "rust", &fixed);
+    assert!(eng.errors(1, fixed.len_chars()).is_empty());
+
+    let bad_json = Rope::from_str("{\"a\": }");
+    wait_spans(&mut eng, 2, 0, "json", &bad_json);
+    assert!(!eng.errors(2, bad_json.len_chars()).is_empty());
+
+    let bad_py = Rope::from_str("def f(\n    pass\n");
+    wait_spans(&mut eng, 3, 0, "python", &bad_py);
+    assert!(!eng.errors(3, bad_py.len_chars()).is_empty());
+}
+
 /// `EZ_BIG=file.c cargo test --release -p ez-syntax timing -- --ignored --nocapture`
 #[test]
 #[ignore]

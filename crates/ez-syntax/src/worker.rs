@@ -14,8 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use ropey::Rope;
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
-use crate::Span;
-use crate::highlight::{LangConfig, build_config, highlight};
+use crate::highlight::{LangConfig, build_config, collect_errors, highlight};
+use crate::{Span, SyntaxError};
 
 pub(crate) type Notifier = Arc<dyn Fn() + Send + Sync>;
 
@@ -30,6 +30,7 @@ pub(crate) struct Done {
     pub version: u64,
     pub lang: String,
     pub spans: Vec<Span>,
+    pub errors: Vec<SyntaxError>,
 }
 
 #[derive(Default)]
@@ -104,6 +105,7 @@ struct Parsed {
     tree: Tree,
     rope: Rope,
     spans: Vec<Span>,
+    errors: Vec<SyntaxError>,
 }
 
 pub(crate) fn spawn(shared: Arc<Shared>) {
@@ -172,7 +174,9 @@ fn process(
     key: u64,
     job: Job,
 ) -> (Done, Option<(Arc<LangConfig>, Tree)>) {
-    let empty = |job: &Job| (Done { version: job.version, lang: job.lang.clone(), spans: Vec::new() }, None);
+    let empty = |job: &Job| {
+        (Done { version: job.version, lang: job.lang.clone(), spans: Vec::new(), errors: Vec::new() }, None)
+    };
     let Some(cfg) = shared.config(&job.lang) else {
         trees.remove(&key);
         return empty(&job);
@@ -189,25 +193,36 @@ fn process(
         }
     };
     let old = trees.remove(&key).filter(|p| p.lang == job.lang);
-    let (tree, spans) = match old {
+    let (tree, spans, errors) = match old {
         None => {
             let Some(tree) = parse(parser, &job.rope, None) else { return empty(&job) };
             let spans = highlight(&cfg, &tree, &job.rope, None);
-            (tree, spans)
+            let errors = collect_errors(&tree, &job.rope);
+            (tree, spans, errors)
         }
         Some(p) => match edit_for(&p.rope, &job.rope) {
-            None => (p.tree, p.spans),
+            None => (p.tree, p.spans, p.errors),
             Some(edit) => {
                 let mut old_tree = p.tree;
                 old_tree.edit(&edit);
                 let Some(tree) = parse(parser, &job.rope, Some(&old_tree)) else { return empty(&job) };
                 let spans = rehighlight(&cfg, &old_tree, &tree, &p.rope, &job.rope, &edit, &p.spans);
-                (tree, spans)
+                let errors = collect_errors(&tree, &job.rope);
+                (tree, spans, errors)
             }
         },
     };
-    trees.insert(key, Parsed { lang: job.lang.clone(), tree: tree.clone(), rope: job.rope, spans: spans.clone() });
-    (Done { version: job.version, lang: job.lang, spans }, Some((cfg, tree)))
+    trees.insert(
+        key,
+        Parsed {
+            lang: job.lang.clone(),
+            tree: tree.clone(),
+            rope: job.rope,
+            spans: spans.clone(),
+            errors: errors.clone(),
+        },
+    );
+    (Done { version: job.version, lang: job.lang, spans, errors }, Some((cfg, tree)))
 }
 
 /// Highlight only the part of the new text whose syntax may have changed

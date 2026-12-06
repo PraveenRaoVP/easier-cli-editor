@@ -105,6 +105,8 @@ pub struct DiffLine {
     pub new_line: Option<usize>,
     /// Followed by "\ No newline at end of file" (needed to rebuild exact patches).
     pub no_newline: bool,
+    /// Char ranges `[start, end)` within `text` changed relative to a paired line.
+    pub inline: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]

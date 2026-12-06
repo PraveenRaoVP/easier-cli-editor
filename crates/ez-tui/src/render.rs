@@ -35,6 +35,38 @@ pub fn fill(buf: &mut Buffer, r: Rect, style: Style) {
     }
 }
 
+/// Compute `(thumb_top, thumb_len)` in `[0, track_h)` for a vertical scrollbar.
+pub fn scrollbar_thumb(track_h: u16, total: usize, visible: usize, offset: usize) -> Option<(u16, u16)> {
+    if track_h == 0 || visible == 0 || total <= visible {
+        return None;
+    }
+    let th = track_h as usize;
+    let len = ((visible * th + total / 2) / total).clamp(1, th);
+    let max_off = total - visible;
+    let max_top = th - len;
+    let top = (offset.min(max_off) * max_top + max_off / 2) / max_off;
+    Some((top as u16, len as u16))
+}
+
+/// Draw a 1-column vertical scrollbar in `rect`.
+pub fn draw_scrollbar(
+    buf: &mut Buffer,
+    rect: Rect,
+    total: usize,
+    visible: usize,
+    offset: usize,
+    track_style: Style,
+    thumb_style: Style,
+) {
+    let thumb = scrollbar_thumb(rect.height, total, visible, offset);
+    for row in 0..rect.height {
+        let y = rect.y + row;
+        let is_thumb = thumb.is_some_and(|(top, len)| row >= top && row < top + len);
+        let (sym, st) = if is_thumb { ("┃", thumb_style) } else { ("│", track_style) };
+        put_str(buf, rect.x, y, sym, 1, st);
+    }
+}
+
 /// Highlight spans overlapping `[start, end)`. Never blocks: highlighting runs
 /// on the syntax worker, and until a result for the current version lands
 /// this returns the previous one (clamped to the text), which is safe to
@@ -269,12 +301,14 @@ fn draw_tabs(f: &mut Frame, app: &mut App, id: PaneId, r: Rect, focused: bool) {
             (format!(" {icon}{name}{} ", if dirty { " ●" } else { "" }), dirty)
         })
         .collect();
+    let btn_w = if id == app.editor.focused && r.width >= 26 { 9 } else { 0 };
+    let tabs_end = r.x + r.width.saturating_sub(btn_w);
     let widths: Vec<u16> = labels.iter().map(|(l, _)| l.chars().count() as u16 + 2).collect();
     // Scroll the bar so the active tab is visible.
     let mut start = 0;
     while start < pane.active {
         let w: u16 = widths[start..=pane.active].iter().sum();
-        if w <= r.width {
+        if w <= tabs_end.saturating_sub(r.x) {
             break;
         }
         start += 1;
@@ -282,7 +316,7 @@ fn draw_tabs(f: &mut Frame, app: &mut App, id: PaneId, r: Rect, focused: bool) {
     let mut x = r.x;
     let mut pushes = Vec::new();
     for (i, (label, _dirty)) in labels.iter().enumerate().skip(start) {
-        if x >= r.x + r.width {
+        if x >= tabs_end {
             break;
         }
         let active = i == pane.active;
@@ -292,7 +326,7 @@ fn draw_tabs(f: &mut Frame, app: &mut App, id: PaneId, r: Rect, focused: bool) {
         } else {
             bar
         };
-        let remaining = r.x + r.width - x;
+        let remaining = tabs_end - x;
         let start_x = x;
         if active && focused {
             put_str(f.buffer_mut(), x, r.y, "▎", 1, Style::default().fg(t.accent).bg(t.tab_active_bg));
@@ -300,10 +334,10 @@ fn draw_tabs(f: &mut Frame, app: &mut App, id: PaneId, r: Rect, focused: bool) {
         }
         x = put_str(f.buffer_mut(), x, r.y, label, remaining.saturating_sub(x - start_x), style);
         let close_x = x;
-        if x < r.x + r.width {
+        if x < tabs_end {
             x = put_str(f.buffer_mut(), x, r.y, "×", 1, style.fg(t.dim));
         }
-        if x < r.x + r.width {
+        if x < tabs_end {
             x = put_str(f.buffer_mut(), x, r.y, " ", 1, style);
         }
         pushes.push((Rect { x: start_x, y: r.y, width: close_x - start_x, height: 1 }, Hit::Tab { pane: id, idx: i }));
@@ -311,6 +345,12 @@ fn draw_tabs(f: &mut Frame, app: &mut App, id: PaneId, r: Rect, focused: bool) {
     }
     for (rect, h) in pushes {
         app.hits.push(rect, h);
+    }
+    if btn_w > 0 {
+        let bx = r.x + r.width - 8;
+        let btn_style = Style::default().bg(t.border).fg(t.fg);
+        put_str(f.buffer_mut(), bx, r.y, " Find… ", 7, btn_style);
+        app.hits.push(Rect { x: bx, y: r.y, width: 7, height: 1 }, Hit::TabFind);
     }
 }
 
@@ -326,8 +366,9 @@ fn draw_text(f: &mut Frame, app: &mut App, id: PaneId, r: Rect, focused: bool) {
     let mut folds = view.folds.clone();
     folds.sync(doc);
     let fm = folds.map(&rope);
+    let sb_w = app.scrollbar_width(r, doc);
     let first_line = fm.display_line(view.scroll_line.min(last));
-    let wrap_w = app.config.editor.wrap.then(|| (r.width.saturating_sub(gutter) as usize).max(1));
+    let wrap_w = app.config.editor.wrap.then(|| (r.width.saturating_sub(gutter + sb_w) as usize).max(1));
     let rows = crate::wrap::Layout { rope: &rope, folds: &fm, tab_width: tw, wrap: wrap_w }.rows_from(first_line, h);
     let end_line =
         rows.last().map(|rw| fm.closed_at(rw.line).unwrap_or(rw.line) + 1).unwrap_or(first_line).min(last + 1);
@@ -398,7 +439,7 @@ fn draw_text(f: &mut Frame, app: &mut App, id: PaneId, r: Rect, focused: bool) {
     let secondary: Vec<usize> =
         ranges.iter().enumerate().filter(|(i, _)| *i != prim_idx).map(|(_, rg)| rg.head).collect();
     let text_x = r.x + gutter;
-    let text_w = r.width.saturating_sub(gutter) as usize;
+    let text_w = r.width.saturating_sub(gutter + sb_w) as usize;
     let ln_mode = app.config.editor.line_numbers;
     let cursorline = app.config.editor.cursorline && focused;
     let buf = f.buffer_mut();
@@ -641,6 +682,17 @@ fn draw_text(f: &mut Frame, app: &mut App, id: PaneId, r: Rect, focused: bool) {
         }
     }
 
+    // Vertical side scrollbar on the right edge of the pane.
+    if sb_w > 0 && r.height > 0 {
+        let sb_rect = Rect { x: r.x + r.width - 1, y: r.y, width: 1, height: r.height };
+        let total_vis = fm.rows_between(0, last + 1);
+        let offset_vis = fm.rows_between(0, first_line);
+        let track = Style::default().fg(t.border).bg(t.bg);
+        let thumb = Style::default().fg(if focused { t.accent } else { t.gutter_active }).bg(t.bg);
+        draw_scrollbar(buf, sb_rect, total_vis, h, offset_vis, track, thumb);
+        app.hits.push(sb_rect, Hit::Scrollbar { pane: id, rect: sb_rect });
+    }
+
     // Terminal cursor for the focused pane.
     if focused && app.overlay.is_none() {
         let head = primary.head.min(rope.len_chars());
@@ -730,6 +782,8 @@ fn draw_explorer(f: &mut Frame, app: &mut App, r: Rect) {
     let h = body.height as usize;
     app.explorer.height = h;
     let n = app.tree.rows().len();
+    let sb_w = u16::from(n > h && r.width > 4 && body.height > 0);
+    let content_w = r.width.saturating_sub(sb_w);
     app.explorer.selected = app.explorer.selected.min(n.saturating_sub(1));
     if app.explorer.selected < app.explorer.scroll {
         app.explorer.scroll = app.explorer.selected;
@@ -761,15 +815,22 @@ fn draw_explorer(f: &mut Frame, app: &mut App, r: Rect) {
         };
         let style = Style::default().bg(bg).fg(fg);
         let style = if node.is_dir { style.add_modifier(Modifier::BOLD) } else { style };
-        fill(f.buffer_mut(), Rect { x: r.x, y, width: r.width, height: 1 }, Style::default().bg(bg));
+        fill(f.buffer_mut(), Rect { x: r.x, y, width: content_w, height: 1 }, Style::default().bg(bg));
         let s = format!(
             " {}{}{}",
             "  ".repeat(node.depth),
             file_icon(&node.name, node.is_dir, node.expanded, icons),
             node.name
         );
-        put_str(f.buffer_mut(), r.x, y, &s, r.width, style);
-        app.hits.push(Rect { x: r.x, y, width: r.width, height: 1 }, Hit::ExplorerRow(i));
+        put_str(f.buffer_mut(), r.x, y, &s, content_w, style);
+        app.hits.push(Rect { x: r.x, y, width: content_w, height: 1 }, Hit::ExplorerRow(i));
+    }
+    if sb_w > 0 {
+        let sb_rect = Rect { x: r.x + r.width - 1, y: body.y, width: 1, height: body.height };
+        let track = Style::default().fg(t.border).bg(t.panel_bg);
+        let thumb = Style::default().fg(if focused { t.accent } else { t.gutter_active }).bg(t.panel_bg);
+        draw_scrollbar(f.buffer_mut(), sb_rect, n, h, app.explorer.scroll, track, thumb);
+        app.hits.push(sb_rect, Hit::ExplorerScrollbar { rect: sb_rect });
     }
     if n == 0 {
         put_str(
@@ -849,7 +910,7 @@ fn draw_status(f: &mut Frame, app: &mut App, r: Rect) {
         );
         app.hits.push(Rect { x: bx, y: r.y, width: x - bx, height: 1 }, Hit::StatusBranch);
     }
-    let (ne, nw) = app.lsp.counts();
+    let (ne, nw) = app.diag_counts();
     if ne + nw > 0 {
         let dx = x + 2;
         let mut xx = put_str(
@@ -1255,6 +1316,8 @@ fn draw_picker(f: &mut Frame, p: &mut Picker, rect: Rect, t: &crate::theme::Them
     let sep_y = inner.y + 1;
     put_str(f.buffer_mut(), inner.x, sep_y, &"─".repeat(inner.width as usize), inner.width, base.fg(t.border));
     let list_h = inner.height.saturating_sub(3) as usize;
+    let sb_w = u16::from(p.filtered.len() > list_h && inner.width > 6 && list_h > 0);
+    let list_w = inner.width.saturating_sub(sb_w);
     if p.selected < p.scroll {
         p.scroll = p.selected;
     } else if p.selected >= p.scroll + list_h {
@@ -1265,14 +1328,14 @@ fn draw_picker(f: &mut Frame, p: &mut Picker, rect: Rect, t: &crate::theme::Them
         let item = &p.items[m.index];
         let sel = i == p.selected;
         let style = if sel { base.bg(t.popup_sel) } else { base };
-        let row_rect = Rect { x: inner.x, y, width: inner.width, height: 1 };
+        let row_rect = Rect { x: inner.x, y, width: list_w, height: 1 };
         fill(f.buffer_mut(), row_rect, style);
         if sel {
             put_str(f.buffer_mut(), inner.x, y, "▌", 1, style.fg(t.accent));
         }
         let mut x = inner.x + 2;
         for (ci, ch) in item.label.chars().enumerate() {
-            if x >= inner.x + inner.width {
+            if x >= inner.x + list_w {
                 break;
             }
             let hl = m.positions.binary_search(&(ci as u32)).is_ok();
@@ -1283,15 +1346,40 @@ fn draw_picker(f: &mut Frame, p: &mut Picker, rect: Rect, t: &crate::theme::Them
             }
             x += 1;
         }
-        if !item.detail.is_empty() && x + 3 < inner.x + inner.width {
-            put_str(f.buffer_mut(), x + 2, y, &item.detail, inner.x + inner.width - x - 2, style.fg(t.dim));
+        if !item.detail.is_empty() && x + 3 < inner.x + list_w {
+            put_str(f.buffer_mut(), x + 2, y, &item.detail, inner.x + list_w - x - 2, style.fg(t.dim));
         }
         hits.push(row_rect, Hit::PickerItem(i));
     }
+    if sb_w > 0 {
+        let sb_rect = Rect { x: inner.x + inner.width - 1, y: sep_y + 1, width: 1, height: list_h as u16 };
+        let track = Style::default().fg(t.border).bg(t.popup_bg);
+        let thumb = Style::default().fg(t.accent).bg(t.popup_bg);
+        draw_scrollbar(f.buffer_mut(), sb_rect, p.filtered.len(), list_h, p.scroll, track, thumb);
+        hits.push(sb_rect, Hit::PickerScrollbar { rect: sb_rect });
+    }
     let footer_y = inner.y + inner.height - 1;
-    let footer =
-        Line::from(vec![TSpan::styled("↑↓ select · Enter open · Ctrl-V open in split · Esc close", base.fg(t.dim))]);
-    f.buffer_mut().set_line(inner.x + 1, footer_y, &footer, inner.width.saturating_sub(1));
+    let (hint, toggle_label) = match &p.finder {
+        Some(crate::ui::FinderMode::Workspace) => {
+            ("↑↓ select · Enter open · Ctrl-V split · Ctrl-B browse · Esc close", Some(" Browse folders "))
+        }
+        Some(crate::ui::FinderMode::Browse(_)) => {
+            ("↑↓ select · Enter open/dir · Backspace up · Ctrl-B workspace · Esc close", Some(" Workspace files "))
+        }
+        None => ("↑↓ select · Enter open · Ctrl-V open in split · Esc close", None),
+    };
+    let toggle_w = toggle_label.map_or(0, |s| s.chars().count() as u16 + 1);
+    let hint_w = inner.width.saturating_sub(1 + toggle_w);
+    let footer = Line::from(vec![TSpan::styled(hint, base.fg(t.dim))]);
+    f.buffer_mut().set_line(inner.x + 1, footer_y, &footer, hint_w);
+    if let Some(label) = toggle_label
+        && inner.width > toggle_w + 4
+    {
+        let lw = label.chars().count() as u16;
+        let lx = inner.x + inner.width - lw - 1;
+        put_str(f.buffer_mut(), lx, footer_y, label, lw, Style::default().bg(t.border).fg(t.accent));
+        hits.push(Rect { x: lx, y: footer_y, width: lw, height: 1 }, Hit::PickerToggleMode);
+    }
 }
 
 /// Cursor shape for the current state.
@@ -1319,5 +1407,16 @@ mod tests {
         let base = vec![sp(0, 10, 1), sp(12, 14, 2)];
         let top = [sp(2, 4, 7), sp(3, 5, 8), sp(12, 14, 9)];
         assert_eq!(overlay_spans(base, &top), [sp(0, 2, 1), sp(2, 4, 7), sp(4, 5, 8), sp(5, 10, 1), sp(12, 14, 9)]);
+    }
+
+    #[test]
+    fn scrollbar_thumb_bounds() {
+        assert_eq!(scrollbar_thumb(20, 10, 20, 0), None);
+        assert_eq!(scrollbar_thumb(0, 100, 20, 0), None);
+        let (top0, len0) = scrollbar_thumb(20, 100, 20, 0).unwrap();
+        assert_eq!(top0, 0);
+        assert_eq!(len0, 4);
+        let (top_end, len_end) = scrollbar_thumb(20, 100, 20, 80).unwrap();
+        assert_eq!(top_end + len_end, 20);
     }
 }

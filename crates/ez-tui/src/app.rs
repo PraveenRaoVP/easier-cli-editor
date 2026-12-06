@@ -87,6 +87,7 @@ pub enum Hit {
         pane: PaneId,
         idx: usize,
     },
+    TabFind,
     Text {
         pane: PaneId,
         rect: Rect,
@@ -101,6 +102,7 @@ pub enum Hit {
     },
     StatusMode,
     PickerItem(usize),
+    PickerToggleMode,
     MenuItem(usize),
     ConfirmButton(usize),
     CompletionItem(usize),
@@ -109,6 +111,16 @@ pub enum Hit {
     /// Gutter of a text area: clicking toggles the fold on that line.
     Gutter {
         pane: PaneId,
+        rect: Rect,
+    },
+    Scrollbar {
+        pane: PaneId,
+        rect: Rect,
+    },
+    ExplorerScrollbar {
+        rect: Rect,
+    },
+    PickerScrollbar {
         rect: Rect,
     },
     SidebarTab(SidebarView),
@@ -161,6 +173,8 @@ impl HitMap {
 #[derive(Debug, Clone, Copy)]
 enum Drag {
     Text { pane: PaneId, anchor: usize },
+    Scrollbar { pane: PaneId, rect: Rect },
+    ExplorerScrollbar { rect: Rect },
     Sidebar,
     Panel,
     Split { id: u64, dir: Dir, area: Rect },
@@ -361,13 +375,19 @@ impl App {
         digits + 3
     }
 
+    /// Width of the right-hand vertical scrollbar for a pane (1 when wide enough).
+    pub fn scrollbar_width(&self, rect: Rect, doc: &Document) -> u16 {
+        u16::from(rect.width > self.gutter_width(doc) + 4)
+    }
+
     /// Soft-wrap width for a pane's text area, or `None` when wrap is off.
     pub fn wrap_width(&self, pane: PaneId, doc: &Document) -> Option<usize> {
         if !self.config.editor.wrap {
             return None;
         }
         let r = self.text_rect(pane)?;
-        Some((r.width.saturating_sub(self.gutter_width(doc)) as usize).max(1))
+        let sb = self.scrollbar_width(r, doc);
+        Some((r.width.saturating_sub(self.gutter_width(doc) + sb) as usize).max(1))
     }
 
     /// The buffer row shown at screen row `y` of a pane's text area.
@@ -527,6 +547,7 @@ impl App {
     /// Open a file (or a directory as the workspace) in the focused pane.
     pub fn open_path(&mut self, path: &Path) {
         let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        let path = path.canonicalize().unwrap_or(path);
         if path.is_dir() {
             self.open_workspace(&path);
             return;
@@ -598,8 +619,9 @@ impl App {
             Some(p) => {
                 let p = if p.is_absolute() { p } else { root.join(p) };
                 doc.readonly = false;
-                if doc.language.is_none() {
-                    doc.language = ez_syntax::detect(&p, None).map(str::to_string);
+                let first = text::line_text(doc.rope(), 0);
+                if let Some(lang) = ez_syntax::detect(&p, Some(&first)) {
+                    doc.language = Some(lang.to_string());
                 }
                 doc.save_to(&p)
             }
@@ -745,16 +767,101 @@ impl App {
         self.tree.refresh();
     }
 
+    pub fn default_browse_dir(&self) -> PathBuf {
+        self.editor
+            .doc()
+            .and_then(|d| d.path())
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.clone())
+    }
+
     pub fn open_finder(&mut self, query: &str) {
+        let q = query.trim();
+        if q.starts_with('/') || q.starts_with("~/") || q == "~" || q.starts_with("./") || q.starts_with("../") {
+            let p = ez_workspace::resolve(&self.root, q);
+            if p.is_dir() {
+                self.open_file_browser(&p, "");
+                return;
+            }
+            if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.open_file_browser(parent, &name);
+                return;
+            }
+        }
         let files = self.file_list();
         let items = files
             .into_iter()
             .map(|f| PickItem { action: PickAction::OpenFile(self.root.join(&f)), label: f, detail: String::new() })
             .collect();
-        let mut p = Picker::new("Open file", items, true);
+        let mut p = Picker::new("File finder", items, true);
+        p.finder = Some(FinderMode::Workspace);
         p.input.set(query);
         p.refilter();
         self.overlay = Overlay::Picker(p);
+    }
+
+    pub fn open_file_browser(&mut self, dir: &Path, query: &str) {
+        let dir = if dir.is_dir() {
+            dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
+        } else {
+            self.default_browse_dir()
+        };
+        let mut dirs_out = Vec::new();
+        let mut files_out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or_else(|_| path.is_dir());
+                if is_dir {
+                    dirs_out.push((name, path));
+                } else {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    files_out.push((name, path, size));
+                }
+            }
+        }
+        dirs_out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then(a.0.cmp(&b.0)));
+        files_out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then(a.0.cmp(&b.0)));
+
+        let mut items = Vec::with_capacity(1 + dirs_out.len() + files_out.len());
+        if let Some(parent) = dir.parent() {
+            items.push(PickItem {
+                label: "..".into(),
+                detail: "parent folder".into(),
+                action: PickAction::BrowseDir(parent.to_path_buf()),
+            });
+        }
+        for (name, path) in dirs_out {
+            items.push(PickItem {
+                label: format!("{name}/"),
+                detail: "folder".into(),
+                action: PickAction::BrowseDir(path),
+            });
+        }
+        for (name, path, size) in files_out {
+            items.push(PickItem { label: name, detail: format_file_size(size), action: PickAction::OpenFile(path) });
+        }
+        let shown = ez_workspace::display_path(&dir, &self.root);
+        let title = if shown.is_empty() { "File finder — .".into() } else { format!("File finder — {shown}") };
+        let mut p = Picker::new(&title, items, true);
+        p.finder = Some(FinderMode::Browse(dir));
+        p.input.set(query);
+        p.refilter();
+        self.overlay = Overlay::Picker(p);
+    }
+
+    fn toggle_finder_mode(&mut self, mode: &FinderMode) {
+        match mode {
+            FinderMode::Workspace => {
+                let dir = self.default_browse_dir();
+                self.open_file_browser(&dir, "");
+            }
+            FinderMode::Browse(_) => self.open_finder(""),
+        }
     }
 
     pub fn open_palette(&mut self) {
@@ -976,6 +1083,11 @@ impl App {
                 return;
             }
             if key == Key::ctrl('p') && self.completion.is_none() {
+                self.blur();
+                self.open_finder("");
+                return;
+            }
+            if key == Key::ctrl('o') && self.mode == InteractionMode::Mouse && self.completion.is_none() {
                 self.blur();
                 self.open_finder("");
                 return;
@@ -1575,7 +1687,8 @@ impl App {
         let tw = self.config.editor.tab_width.max(1);
         let rope = doc.rope().clone();
         let h = (rect.height as usize).max(1);
-        let w = (rect.width as usize).saturating_sub(gutter).max(1);
+        let sb = self.scrollbar_width(rect, doc) as usize;
+        let w = (rect.width as usize).saturating_sub(gutter + sb).max(1);
         let so = self.config.editor.scrolloff.min(h.saturating_sub(1) / 2);
         let wrap = self.wrap_width(self.editor.focused, doc);
         let fm = self.fold_map();
@@ -1616,7 +1729,25 @@ impl App {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
                     if let Some(item) = p.current().cloned() {
-                        self.pick(item.action, key.mods.ctrl);
+                        match item.action {
+                            PickAction::BrowseDir(dir) => self.open_file_browser(&dir, ""),
+                            other => self.pick(other, key.mods.ctrl),
+                        }
+                    }
+                }
+                KeyCode::Char('b') if key.mods.ctrl && p.finder.is_some() => {
+                    if let Some(mode) = &p.finder {
+                        self.toggle_finder_mode(mode);
+                    }
+                }
+                KeyCode::Backspace
+                    if p.input.is_empty()
+                        && matches!(&p.finder, Some(FinderMode::Browse(d)) if d.parent().is_some()) =>
+                {
+                    if let Some(FinderMode::Browse(d)) = &p.finder
+                        && let Some(parent) = d.parent()
+                    {
+                        self.open_file_browser(parent, "");
                     }
                 }
                 KeyCode::Down | KeyCode::Tab => {
@@ -1653,6 +1784,30 @@ impl App {
                 }
                 _ => {
                     if p.input.handle(key) {
+                        if matches!(p.finder, Some(FinderMode::Workspace))
+                            && (p.input.text.starts_with('/')
+                                || p.input.text.starts_with("~/")
+                                || p.input.text.starts_with("./")
+                                || p.input.text.starts_with("../"))
+                        {
+                            self.open_finder(&p.input.text);
+                            return;
+                        }
+                        if let Some(FinderMode::Browse(dir)) = &p.finder
+                            && let Some(sub) = p.input.text.strip_suffix('/')
+                        {
+                            let candidate = if p.input.text == "/" {
+                                PathBuf::from("/")
+                            } else if p.input.text == "~/" {
+                                dirs::home_dir().unwrap_or_else(|| dir.clone())
+                            } else {
+                                ez_workspace::resolve(dir, sub)
+                            };
+                            if candidate.is_dir() {
+                                self.open_file_browser(&candidate, "");
+                                return;
+                            }
+                        }
                         p.refilter();
                     }
                     self.overlay = Overlay::Picker(p);
@@ -1911,6 +2066,7 @@ impl App {
                 }
                 self.open_path(&p);
             }
+            PickAction::BrowseDir(dir) => self.open_file_browser(&dir, ""),
             PickAction::RunCommand(c) => self.run_command(&c),
             PickAction::FillCommand(c) => self.open_cmdline(':', &c),
             PickAction::OpenWorkspace(p) => self.open_workspace(&p),
@@ -2373,13 +2529,24 @@ impl App {
                     if let Overlay::Picker(p) = &mut self.overlay {
                         if p.selected == i {
                             let action = p.current().map(|it| it.action.clone());
-                            self.overlay = Overlay::None;
-                            if let Some(a) = action {
-                                self.pick(a, false);
+                            match action {
+                                Some(PickAction::BrowseDir(dir)) => self.open_file_browser(&dir, ""),
+                                Some(a) => {
+                                    self.overlay = Overlay::None;
+                                    self.pick(a, false);
+                                }
+                                None => self.overlay = Overlay::None,
                             }
                         } else {
                             p.selected = i;
                         }
+                    }
+                }
+                Some(Hit::PickerToggleMode) => {
+                    if let Overlay::Picker(p) = &self.overlay
+                        && let Some(mode) = p.finder.clone()
+                    {
+                        self.toggle_finder_mode(&mode);
                     }
                 }
                 Some(Hit::MenuItem(i)) => {
@@ -2392,6 +2559,17 @@ impl App {
                     if let Overlay::Confirm(c) = std::mem::replace(&mut self.overlay, Overlay::None) {
                         let a = c.buttons[i].1.clone();
                         self.confirm(a);
+                    }
+                }
+                Some(Hit::PickerScrollbar { rect }) => {
+                    if let Overlay::Picker(p) = &mut self.overlay
+                        && !p.filtered.is_empty()
+                    {
+                        let list_h = rect.height as usize;
+                        let max_off = p.filtered.len().saturating_sub(list_h);
+                        let off = scroll_offset_from_y(rect, y, max_off);
+                        p.scroll = off;
+                        p.selected = p.selected.clamp(off, (off + list_h.saturating_sub(1)).min(p.filtered.len() - 1));
                     }
                 }
                 Some(Hit::Overlay) => {}
@@ -2416,6 +2594,10 @@ impl App {
                 self.set_active_tab(idx);
             }
             Hit::TabClose { pane, idx } => self.request_close_tab(pane, idx, false),
+            Hit::TabFind => {
+                self.blur();
+                self.open_finder("");
+            }
             Hit::Text { pane, rect } => {
                 self.focus_pane(pane);
                 let Some(pos) = self.pos_at(pane, rect, x, y) else { return };
@@ -2504,6 +2686,18 @@ impl App {
                 WelcomeAction::NewProject => self.new_project(""),
                 WelcomeAction::Help => self.run_command("help"),
             },
+            Hit::Scrollbar { pane, rect } => {
+                self.focus_pane(pane);
+                self.scroll_pane_to_y(pane, rect, y);
+                self.drag = Some(Drag::Scrollbar { pane, rect });
+            }
+            Hit::ExplorerScrollbar { rect } => {
+                self.blur();
+                self.focus = Focus::Explorer;
+                self.scroll_explorer_to_y(rect, y);
+                self.drag = Some(Drag::ExplorerScrollbar { rect });
+            }
+            Hit::PickerScrollbar { .. } => {}
             Hit::Gutter { pane, rect } => {
                 let line = self.row_at(pane, rect, y).filter(|rw| rw.first).map(|rw| rw.line);
                 self.focus_pane(pane);
@@ -2586,7 +2780,7 @@ impl App {
                 self.blur();
                 self.focus = Focus::Database;
             }
-            Hit::PickerItem(_) | Hit::MenuItem(_) | Hit::ConfirmButton(_) | Hit::Overlay => {}
+            Hit::PickerItem(_) | Hit::PickerToggleMode | Hit::MenuItem(_) | Hit::ConfirmButton(_) | Hit::Overlay => {}
         }
     }
 
@@ -2619,6 +2813,8 @@ impl App {
                     self.ensure_visible();
                 }
             }
+            Some(Drag::Scrollbar { pane, rect }) => self.scroll_pane_to_y(pane, rect, y),
+            Some(Drag::ExplorerScrollbar { rect }) => self.scroll_explorer_to_y(rect, y),
             Some(Drag::Sidebar) => {
                 self.explorer.width = x.clamp(12, 80);
             }
@@ -2638,6 +2834,26 @@ impl App {
         }
     }
 
+    fn scroll_pane_to_y(&mut self, pane: PaneId, rect: Rect, y: u16) {
+        let Some(p) = self.editor.panes.get_mut(&pane) else { return };
+        let Some(v) = p.view_mut() else { return };
+        let Some(doc) = self.editor.docs.get(&v.doc) else { return };
+        let rope = doc.rope();
+        let count = text::line_count(rope);
+        v.folds.sync(doc);
+        let fm = v.folds.map(rope);
+        let total_vis = fm.rows_between(0, count);
+        let max_off = total_vis.saturating_sub(rect.height as usize);
+        let target_vis = scroll_offset_from_y(rect, y, max_off);
+        v.scroll_line = fm.advance(0, target_vis, count);
+    }
+
+    fn scroll_explorer_to_y(&mut self, rect: Rect, y: u16) {
+        let n = self.tree.rows().len();
+        let max_off = n.saturating_sub(self.explorer.height);
+        self.explorer.scroll = scroll_offset_from_y(rect, y, max_off);
+    }
+
     fn mouse_scroll(&mut self, hit: Option<Hit>, down: bool) {
         let n = self.config.editor.mouse_scroll_lines.max(1);
         match (&mut self.overlay, hit) {
@@ -2649,7 +2865,7 @@ impl App {
             _ => return,
         }
         match hit {
-            Some(Hit::Text { pane, .. }) | Some(Hit::Tab { pane, .. }) => {
+            Some(Hit::Text { pane, .. }) | Some(Hit::Tab { pane, .. }) | Some(Hit::Scrollbar { pane, .. }) => {
                 let last = self
                     .editor
                     .panes
@@ -2686,7 +2902,7 @@ impl App {
                 }
                 self.panel_scroll(down);
             }
-            Some(Hit::ExplorerRow(_)) | Some(Hit::ExplorerArea) => {
+            Some(Hit::ExplorerRow(_)) | Some(Hit::ExplorerArea) | Some(Hit::ExplorerScrollbar { .. }) => {
                 let max = self.tree.rows().len().saturating_sub(self.explorer.height);
                 self.explorer.scroll =
                     if down { (self.explorer.scroll + n).min(max) } else { self.explorer.scroll.saturating_sub(n) };
@@ -2727,6 +2943,7 @@ impl App {
                     ("Toggle fold".into(), "za".into(), MenuAction::Ex("fold".into())),
                     ("Split right".into(), "C-w v".into(), MenuAction::Ex("vsplit".into())),
                     ("Split down".into(), "C-w s".into(), MenuAction::Ex("split".into())),
+                    ("File finder...".into(), "Ctrl-P".into(), MenuAction::Ex("open".into())),
                     ("Save".into(), "Ctrl-S / :w".into(), MenuAction::Ex("w".into())),
                 ]
             }
@@ -2741,6 +2958,7 @@ impl App {
                     ("Rename".into(), "r".into(), MenuAction::Rename(node.path.clone())),
                     ("Delete".into(), "d".into(), MenuAction::Delete(node.path.clone())),
                     ("Copy path".into(), "y".into(), MenuAction::CopyPath(node.path)),
+                    ("File finder...".into(), "Ctrl-P".into(), MenuAction::Ex("open".into())),
                     ("Refresh".into(), "R".into(), MenuAction::Ex("refresh".into())),
                 ]
             }
@@ -2749,6 +2967,7 @@ impl App {
                 vec![
                     ("New file".into(), "a".into(), MenuAction::NewFile(root.clone())),
                     ("New folder".into(), "A".into(), MenuAction::NewDir(root)),
+                    ("File finder...".into(), "Ctrl-P".into(), MenuAction::Ex("open".into())),
                     ("Refresh".into(), "R".into(), MenuAction::Ex("refresh".into())),
                 ]
             }
@@ -2772,4 +2991,24 @@ impl App {
 fn is_subsequence(needle: &str, hay: &str) -> bool {
     let mut it = hay.chars();
     needle.chars().all(|c| it.any(|h| h == c))
+}
+
+/// Map a vertical coordinate within `rect` to an offset in `0..=max_off`.
+fn scroll_offset_from_y(rect: Rect, y: u16, max_off: usize) -> usize {
+    if rect.height <= 1 || max_off == 0 {
+        return 0;
+    }
+    let row = y.saturating_sub(rect.y).min(rect.height - 1) as usize;
+    let span = (rect.height - 1) as usize;
+    (row * max_off + span / 2) / span
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }

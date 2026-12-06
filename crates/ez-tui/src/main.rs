@@ -112,6 +112,7 @@ fn main() -> anyhow::Result<()> {
             }
             _ => {
                 let p = cwd.join(&a);
+                let p = p.canonicalize().unwrap_or(p);
                 if p.is_dir() && root.is_none() && files.is_empty() {
                     root = Some(p);
                 } else {
@@ -142,6 +143,7 @@ fn main() -> anyhow::Result<()> {
     let events = event::EventTx::new(tx.clone());
     let mut app = app::App::new(root, files, kitty, events);
     app.apply_mouse_capture();
+    app.after_events();
 
     std::thread::spawn(move || {
         while let Ok(ev) = crossterm_event::read() {

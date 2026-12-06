@@ -2579,16 +2579,48 @@ fn draw_diff(f: &mut Frame, app: &mut App, r: Rect) {
                     1,
                     Style::default().bg(bg).fg(fg).add_modifier(Modifier::BOLD),
                 );
-                let content = l.text.replace('\t', "    ");
-                let x = body.x + num_w * 2 + 2;
-                put_str(
-                    f.buffer_mut(),
-                    x,
-                    y,
-                    &content,
-                    (body.x + body.width).saturating_sub(x),
-                    Style::default().bg(bg).fg(t.fg),
-                );
+                let mut x = body.x + num_w * 2 + 2;
+                let max_x = body.x + body.width;
+                let base_st = Style::default().bg(bg).fg(t.fg);
+                let hl_st = if l.inline.is_empty() {
+                    base_st
+                } else if is_cur || in_sel {
+                    Style::default().bg(bg).fg(fg).add_modifier(Modifier::BOLD)
+                } else {
+                    match l.kind {
+                        LineKind::Added => {
+                            Style::default().bg(t.diff_add_hl).fg(t.git_added).add_modifier(Modifier::BOLD)
+                        }
+                        LineKind::Removed => {
+                            Style::default().bg(t.diff_del_hl).fg(t.git_deleted).add_modifier(Modifier::BOLD)
+                        }
+                        LineKind::Context => base_st,
+                    }
+                };
+                let mut inline_i = 0;
+                for (ci, ch) in l.text.chars().enumerate() {
+                    if x >= max_x {
+                        break;
+                    }
+                    while inline_i < l.inline.len() && l.inline[inline_i].1 <= ci {
+                        inline_i += 1;
+                    }
+                    let changed = l.inline.get(inline_i).is_some_and(|&(s, e)| s <= ci && ci < e);
+                    let st = if changed { hl_st } else { base_st };
+                    if ch == '\t' {
+                        let w = 4u16.min(max_x - x);
+                        x = put_str(f.buffer_mut(), x, y, "    ", w, st);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        let cw = ez_core::text::char_width(ch) as u16;
+                        if cw > 0 && x + cw <= max_x {
+                            x = put_str(f.buffer_mut(), x, y, s, cw, st);
+                        } else if cw > 0 {
+                            break;
+                        }
+                    }
+                }
                 if l.no_newline {
                     put_str(
                         f.buffer_mut(),

@@ -78,6 +78,14 @@ pub struct Span {
     pub highlight: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxError {
+    /// Char offsets, `[start, end)`. Missing tokens have `start == end`.
+    pub start: usize,
+    pub end: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LanguageInfo {
     pub id: &'static str,
@@ -170,6 +178,7 @@ struct Cached {
     version: u64,
     lang: String,
     spans: Vec<Span>,
+    errors: Vec<SyntaxError>,
     folds: Option<Vec<(usize, usize)>>,
 }
 
@@ -221,7 +230,10 @@ impl SyntaxEngine {
             (q.results.drain().collect(), q.folds.drain().collect())
         };
         for (key, d) in done {
-            self.cache.insert(key, Cached { version: d.version, lang: d.lang, spans: d.spans, folds: None });
+            self.cache.insert(
+                key,
+                Cached { version: d.version, lang: d.lang, spans: d.spans, errors: d.errors, folds: None },
+            );
         }
         for (key, (version, f)) in folds {
             if let Some(c) = self.cache.get_mut(&key)
@@ -248,7 +260,8 @@ impl SyntaxEngine {
                 if rope.len_bytes() > MAX_HIGHLIGHT_BYTES || language_info(lang).is_none() {
                     self.requested.remove(&key);
                     self.shared.forget(key);
-                    let c = Cached { version, lang: lang.to_string(), spans: Vec::new(), folds: None };
+                    let c =
+                        Cached { version, lang: lang.to_string(), spans: Vec::new(), errors: Vec::new(), folds: None };
                     self.cache.insert(key, c);
                 } else {
                     self.requested.insert(key, (version, lang.to_string()));
@@ -273,6 +286,20 @@ impl SyntaxEngine {
     /// [`highlights`](Self::highlights) returned are older than `version`.
     pub fn is_stale(&self, key: u64, version: u64) -> bool {
         self.requested.contains_key(&key) && self.cache.get(&key).is_none_or(|c| c.version != version)
+    }
+
+    /// Syntax errors (`ERROR` / `MISSING` nodes) from the latest parsed tree
+    /// for `key`, clamped to `rope_len` chars.
+    pub fn errors(&self, key: u64, rope_len: usize) -> Vec<SyntaxError> {
+        let Some(c) = self.cache.get(&key) else { return Vec::new() };
+        c.errors
+            .iter()
+            .filter_map(|e| {
+                let s = e.start.min(rope_len);
+                let end = e.end.min(rope_len).max(s);
+                (s <= rope_len).then(|| SyntaxError { start: s, end, message: e.message.clone() })
+            })
+            .collect()
     }
 
     /// Fold ranges from the syntax tree for `version` of the document:

@@ -33,6 +33,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     cmd!("edit", ["e"], "[path]", "Open a file (no path: reload; ! discards changes)"),
     cmd!("enew", ["ene"], "", "New untitled file"),
     cmd!("open", ["o", "find", "files"], "[query]", "Fuzzy-find and open a file"),
+    cmd!("browse", ["findfile"], "[path]", "Browse folders and open a file"),
     cmd!("vsplit", ["vs", "vsp"], "[path]", "Split the editor vertically"),
     cmd!("split", ["sp"], "[path]", "Split the editor horizontally"),
     cmd!("vnew", ["vne"], "", "Vertical split with a new file"),
@@ -308,6 +309,15 @@ impl App {
                     self.blur();
                     self.open_finder(args);
                 }
+            }
+            "browse" => {
+                self.blur();
+                let dir = if args.trim().is_empty() {
+                    self.default_browse_dir()
+                } else {
+                    ez_workspace::resolve(&self.root, args)
+                };
+                self.open_file_browser(&dir, "");
             }
             "vsplit" | "split" | "vnew" | "new" => {
                 self.blur();

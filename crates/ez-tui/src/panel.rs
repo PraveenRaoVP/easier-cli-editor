@@ -126,6 +126,14 @@ impl App {
     pub fn problems(&self) -> Vec<(PathBuf, Diagnostic)> {
         let mut v: Vec<(PathBuf, Diagnostic)> =
             self.lsp.diagnostics.iter().flat_map(|(p, ds)| ds.iter().map(move |d| (p.clone(), d.clone()))).collect();
+        for doc in self.editor.docs.values() {
+            if !self.has_lsp_diagnostics(doc) {
+                let path = doc.path().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(doc.display_name()));
+                for (_, _, d) in self.doc_syntax_diagnostics(doc.id) {
+                    v.push((path.clone(), d));
+                }
+            }
+        }
         v.sort_by(|a, b| {
             severity_rank(a.1.severity)
                 .cmp(&severity_rank(b.1.severity))
@@ -295,7 +303,17 @@ pub fn draw_panel(f: &mut Frame, app: &mut App, r: Rect) {
     fill(f.buffer_mut(), head, head_style);
     app.hits.push(head, Hit::PanelBorder);
     let mut x = r.x + 1;
-    let n_problems = app.lsp.diagnostics.values().map(Vec::len).sum::<usize>();
+    let n_problems = {
+        let (e, w) = app.diag_counts();
+        let other: usize = app
+            .lsp
+            .diagnostics
+            .values()
+            .flatten()
+            .filter(|d| !matches!(d.severity, ez_lsp::Severity::Error | ez_lsp::Severity::Warning))
+            .count();
+        e + w + other
+    };
     for tab in PanelTab::ALL {
         let mut label = tab.label().to_string();
         if tab == PanelTab::Problems && n_problems > 0 {

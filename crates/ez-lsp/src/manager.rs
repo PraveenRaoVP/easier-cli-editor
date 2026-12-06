@@ -341,6 +341,11 @@ impl LspManager {
         self.doc_server(path).map_or(PositionEncoding::Utf16, |s| lock_state(s).encoding)
     }
 
+    /// Whether a running server currently manages `path`.
+    pub fn is_doc_server_running(&self, path: &Path) -> bool {
+        self.doc_server(path).is_some_and(|s| matches!(s.shared.phase(), Phase::Running))
+    }
+
     /// `(server name, language ids, state)` with state `"starting"`, `"running"` or `"exited: <msg>"`.
     pub fn status(&self) -> Vec<(String, Vec<String>, String)> {
         let mut out: Vec<_> = self

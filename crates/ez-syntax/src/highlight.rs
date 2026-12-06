@@ -26,7 +26,7 @@ use ropey::Rope;
 use tree_sitter::{Language, Node, Query, QueryCursor, QueryMatch, StreamingIterator, Tree};
 
 use crate::fold::FoldKinds;
-use crate::{HIGHLIGHT_NAMES, Span};
+use crate::{HIGHLIGHT_NAMES, Span, SyntaxError};
 
 /// Everything the worker needs for one language.
 pub(crate) struct LangConfig {
@@ -225,4 +225,57 @@ pub(crate) fn merge_adjacent(spans: &mut Vec<Span>) {
             false
         }
     });
+}
+
+const MAX_SYNTAX_ERRORS: usize = 100;
+
+/// Collect tree-sitter `ERROR` and `MISSING` nodes as char-range diagnostics.
+pub(crate) fn collect_errors(tree: &Tree, rope: &Rope) -> Vec<SyntaxError> {
+    let root = tree.root_node();
+    if !root.has_error() {
+        return Vec::new();
+    }
+    let len = rope.len_bytes();
+    let mut out: Vec<SyntaxError> = Vec::new();
+    let mut cursor = root.walk();
+    'walk: loop {
+        let node = cursor.node();
+        let descend = if node.is_missing() {
+            let s = rope.byte_to_char(node.start_byte().min(len));
+            let kind = node.kind().lines().next().unwrap_or("token");
+            if out.last().is_none_or(|prev| prev.start != s) {
+                out.push(SyntaxError { start: s, end: s, message: format!("Syntax error: missing {kind}") });
+            }
+            false
+        } else if node.is_error() {
+            let s = rope.byte_to_char(node.start_byte().min(len));
+            let raw_e = rope.byte_to_char(node.end_byte().min(len)).max(s);
+            let line = rope.char_to_line(s);
+            let line_end = if line + 1 < rope.len_lines() {
+                rope.line_to_char(line + 1).saturating_sub(1).max(s)
+            } else {
+                rope.len_chars()
+            };
+            let e = raw_e.min(line_end);
+            if out.last().is_none_or(|prev| prev.start != s) {
+                out.push(SyntaxError { start: s, end: e, message: "Syntax error".to_string() });
+            }
+            false
+        } else {
+            node.has_error()
+        };
+
+        if out.len() >= MAX_SYNTAX_ERRORS {
+            break;
+        }
+        if descend && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    out
 }
