@@ -2342,6 +2342,7 @@ impl App {
                 self.registers.yank(Some('+'), ez_core::register::RegisterValue::new(s.clone(), false));
                 self.msg(format!("Copied {s}"));
             }
+            MenuAction::Git(g) => self.git_menu_action(g),
         }
         self.ensure_visible();
     }
@@ -2980,6 +2981,13 @@ impl App {
                     ("Split down".into(), "C-w s".into(), MenuAction::Ex("split".into())),
                     ("Reveal in explorer".into(), "".into(), MenuAction::Ex("reveal".into())),
                 ]
+            }
+            Some(Hit::Git(g)) => {
+                let items = self.git_context_menu_items(g);
+                if items.is_empty() {
+                    return;
+                }
+                items
             }
             _ => return,
         };

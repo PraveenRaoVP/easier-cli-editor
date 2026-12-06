@@ -51,6 +51,38 @@ impl GitCmd {
         self
     }
 
+    /// Supply ephemeral HTTPS credentials or fall back to `gh auth git-credential` when logged in.
+    pub(crate) fn https_auth(mut self, auth: Option<&(String, String)>, dir: &Path) -> Self {
+        if let Some((user, pass)) = auth {
+            self.cmd
+                .env("EZ_GIT_USER", user)
+                .env("EZ_GIT_PASS", pass)
+                .args([
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "credential.helper=!f() { [ \"$1\" = get ] && printf \"username=%s\\npassword=%s\\n\" \"$EZ_GIT_USER\" \"$EZ_GIT_PASS\"; }; f",
+                ]);
+            return self;
+        }
+        let has_helper = GitCmd::new(dir)
+            .readonly()
+            .args(["config", "--get-all", "credential.helper"])
+            .run()
+            .is_ok_and(|s| s.lines().any(|l| !l.trim().is_empty()));
+        if !has_helper
+            && Command::new("gh")
+                .args(["auth", "status"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            self.cmd.args(["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]);
+        }
+        self
+    }
+
     pub(crate) fn arg(mut self, a: impl AsRef<OsStr>) -> Self {
         self.cmd.arg(a);
         self

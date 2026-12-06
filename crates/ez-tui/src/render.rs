@@ -1176,7 +1176,11 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             f.render_widget(block(&p.title, &t), rect);
             let inner = Rect { x: rect.x + 2, y: rect.y + 1, width: rect.width.saturating_sub(4), height: 1 };
             let masked;
-            let shown = if matches!(p.action, crate::ui::PromptAction::DbPassword(_)) {
+            let shown = if matches!(
+                p.action,
+                crate::ui::PromptAction::DbPassword(_)
+                    | crate::ui::PromptAction::Git(crate::git_ui::GitPrompt::HttpsPass(_))
+            ) {
                 masked = "•".repeat(p.input.len());
                 &masked
             } else {

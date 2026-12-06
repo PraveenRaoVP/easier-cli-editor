@@ -64,6 +64,9 @@ pub enum GitHit {
     Tab(GitTab),
     Row(usize),
     Check(usize),
+    CheckHeader(bool),
+    DiscardEntry(usize),
+    FileDiscard(usize),
     DiffRow(usize),
     HunkStage(usize),
     HunkDiscard(usize),
@@ -83,6 +86,22 @@ pub enum GitHit {
 }
 
 #[derive(Debug, Clone)]
+pub enum GitMenuAction {
+    ToggleEntry(usize),
+    DiscardEntry(usize),
+    OpenEntry(usize),
+    StageAll,
+    UnstageAll,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PendingGitNet {
+    Fetch,
+    Pull(bool),
+    Push(bool),
+}
+
+#[derive(Debug, Clone)]
 pub enum GitPick {
     Checkout(String),
     Reset(String, &'static str),
@@ -97,6 +116,8 @@ pub enum GitPrompt {
     CreatePr,
     Review(u64, &'static str),
     AddRemote,
+    HttpsUser,
+    HttpsPass(String),
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +137,7 @@ pub enum GitConfirm {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChangeRow {
-    Header(String),
+    Header { title: String, staged: Option<bool> },
     Entry { idx: usize, staged: bool },
 }
 
@@ -169,6 +190,9 @@ pub struct GitState {
     list_h: usize,
     diff_h: usize,
     gutter_pending: bool,
+    pub https_creds: Option<(String, String)>,
+    pub last_https_user: String,
+    pub pending_net: Option<PendingGitNet>,
 }
 
 impl GitState {
@@ -204,6 +228,9 @@ impl GitState {
             list_h: 10,
             diff_h: 10,
             gutter_pending: false,
+            https_creds: None,
+            last_https_user: String::new(),
+            pending_net: None,
         }
     }
 
@@ -224,15 +251,15 @@ impl GitState {
         let unstaged: Vec<usize> =
             (0..st.entries.len()).filter(|&i| !st.entries[i].is_conflicted() && st.entries[i].is_unstaged()).collect();
         if !conflicted.is_empty() {
-            rows.push(ChangeRow::Header(format!("Merge conflicts ({})", conflicted.len())));
+            rows.push(ChangeRow::Header { title: format!("Merge conflicts ({})", conflicted.len()), staged: None });
             rows.extend(conflicted.into_iter().map(|idx| ChangeRow::Entry { idx, staged: false }));
         }
         if !staged.is_empty() {
-            rows.push(ChangeRow::Header(format!("Staged changes ({})", staged.len())));
+            rows.push(ChangeRow::Header { title: format!("Staged changes ({})", staged.len()), staged: Some(true) });
             rows.extend(staged.into_iter().map(|idx| ChangeRow::Entry { idx, staged: true }));
         }
         if !unstaged.is_empty() {
-            rows.push(ChangeRow::Header(format!("Changes ({})", unstaged.len())));
+            rows.push(ChangeRow::Header { title: format!("Changes ({})", unstaged.len()), staged: Some(false) });
             rows.extend(unstaged.into_iter().map(|idx| ChangeRow::Entry { idx, staged: false }));
         }
         rows
@@ -271,7 +298,7 @@ impl GitState {
         let rows = self.change_rows();
         match rows.get(self.sels[0])? {
             ChangeRow::Entry { idx, staged } => Some((self.status.as_ref()?.entries[*idx].clone(), *staged)),
-            ChangeRow::Header(_) => None,
+            ChangeRow::Header { .. } => None,
         }
     }
 
@@ -462,7 +489,7 @@ impl App {
         }
         let rows = self.git.change_rows();
         let mut i = self.git.sels[0].min(rows.len().saturating_sub(1)) as isize;
-        while (0..rows.len() as isize).contains(&i) && matches!(rows[i as usize], ChangeRow::Header(_)) {
+        while (0..rows.len() as isize).contains(&i) && matches!(rows[i as usize], ChangeRow::Header { .. }) {
             i += dir;
         }
         if !(0..rows.len() as isize).contains(&i) {
@@ -628,7 +655,12 @@ impl App {
     }
 
     /// Run a network operation in the background.
-    fn git_network(&mut self, label: &str, f: impl FnOnce(&Repo) -> ez_git::Result<String> + Send + 'static) {
+    fn git_network(
+        &mut self,
+        label: &str,
+        retry: Option<PendingGitNet>,
+        f: impl FnOnce(&Repo) -> ez_git::Result<String> + Send + 'static,
+    ) {
         let Some(repo) = self.repo() else { return };
         if let Some(b) = &self.git.busy {
             self.err(format!("Busy: {b}"));
@@ -651,8 +683,17 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        app.log("git", &e.to_string(), true);
-                        app.err(format!("{label} failed: {}", e.to_string().lines().next().unwrap_or("")));
+                        let msg = e.to_string();
+                        app.log("git", &msg, true);
+                        if is_git_auth_error(&msg)
+                            && let Some(op) = retry
+                        {
+                            app.git.https_creds = None;
+                            app.git.pending_net = Some(op);
+                            app.prompt_git_https_user();
+                        } else {
+                            app.err(format!("{label} failed: {}", msg.lines().next().unwrap_or("")));
+                        }
                     }
                 }
                 app.git_refresh();
@@ -665,12 +706,23 @@ impl App {
         );
     }
 
+    fn prompt_git_https_user(&mut self) {
+        let prefill = self.git.last_https_user.clone();
+        self.overlay = Overlay::Prompt(Prompt {
+            title: "Git HTTPS username (or run `gh auth login`)".into(),
+            input: LineInput::with(&prefill),
+            action: PromptAction::Git(GitPrompt::HttpsUser),
+        });
+    }
+
     pub fn git_fetch(&mut self) {
-        self.git_network("Fetch", |r| r.fetch(None));
+        let auth = self.git.https_creds.clone();
+        self.git_network("Fetch", Some(PendingGitNet::Fetch), move |r| r.fetch_with(None, auth.as_ref()));
     }
 
     pub fn git_pull(&mut self, rebase: bool) {
-        self.git_network("Pull", move |r| r.pull(rebase));
+        let auth = self.git.https_creds.clone();
+        self.git_network("Pull", Some(PendingGitNet::Pull(rebase)), move |r| r.pull_with(rebase, auth.as_ref()));
     }
 
     pub fn git_push(&mut self, force: bool) {
@@ -690,7 +742,10 @@ impl App {
         };
         let remote = st.upstream.as_deref().and_then(|u| u.split('/').next()).map(String::from).unwrap_or(remote);
         let set_upstream = st.upstream.is_none();
-        self.git_network("Push", move |r| r.push(&remote, &branch, set_upstream, force));
+        let auth = self.git.https_creds.clone();
+        self.git_network("Push", Some(PendingGitNet::Push(force)), move |r| {
+            r.push_with(&remote, &branch, set_upstream, force, auth.as_ref())
+        });
     }
 
     /// Commit with the summary/description from the commit box.
@@ -744,6 +799,50 @@ impl App {
             self.git.summary.set(parts.next().unwrap_or("").trim());
             self.git.description.set(parts.next().unwrap_or("").trim().replace('\n', " ").as_str());
         }
+    }
+
+    fn confirm_discard_entry(&mut self, e: StatusEntry, staged: bool) {
+        if staged {
+            self.err("Unstage the file first (Space), then discard it");
+            return;
+        }
+        let what =
+            if e.worktree == FileState::Untracked { "Delete the untracked file" } else { "Discard all changes to" };
+        self.overlay = Overlay::Confirm(Confirm {
+            title: "Discard changes".into(),
+            message: format!("{what} {}? This cannot be undone.", e.path.display()),
+            buttons: vec![
+                ("Discard".into(), ConfirmAction::Git(GitConfirm::DiscardFiles(vec![e.path]))),
+                ("Cancel".into(), ConfirmAction::Cancel),
+            ],
+            selected: 1,
+        });
+    }
+
+    pub fn git_discard_entry(&mut self, row: usize) {
+        let rows = self.git.change_rows();
+        let Some(ChangeRow::Entry { idx, staged }) = rows.get(row).cloned() else { return };
+        let Some(e) = self.git.status.as_ref().map(|s| s.entries[idx].clone()) else { return };
+        self.confirm_discard_entry(e, staged);
+    }
+
+    pub fn git_discard_file(&mut self, file_idx: usize) {
+        if !self.git.diff_editable || self.git.diff_staged {
+            self.err("Unstage the file first, then discard it");
+            return;
+        }
+        let Some(fd) = self.git.diff.get(file_idx) else { return };
+        let path = fd.path.clone();
+        let entry =
+            self.git.status.as_ref().and_then(|s| s.entries.iter().find(|e| e.path == path).cloned()).unwrap_or(
+                StatusEntry {
+                    path: path.clone(),
+                    orig_path: fd.old_path.clone(),
+                    index: FileState::Unmodified,
+                    worktree: FileState::Modified,
+                },
+            );
+        self.confirm_discard_entry(entry, false);
     }
 
     /// Stage/unstage the selected file (Space).
@@ -971,24 +1070,7 @@ Conflicts    open the file and use :conflict ours|theirs|both, then stage it; A 
             KeyCode::Char('A') => self.git_toggle_amend(),
             KeyCode::Char('d') => {
                 if let Some((e, staged)) = self.git.selected_entry() {
-                    if staged {
-                        self.err("Unstage the file first (Space), then discard it");
-                    } else {
-                        let what = if e.worktree == FileState::Untracked {
-                            "Delete the untracked file"
-                        } else {
-                            "Discard all changes to"
-                        };
-                        self.overlay = Overlay::Confirm(Confirm {
-                            title: "Discard changes".into(),
-                            message: format!("{what} {}? This cannot be undone.", e.path.display()),
-                            buttons: vec![
-                                ("Discard".into(), ConfirmAction::Git(GitConfirm::DiscardFiles(vec![e.path]))),
-                                ("Cancel".into(), ConfirmAction::Cancel),
-                            ],
-                            selected: 1,
-                        });
-                    }
+                    self.confirm_discard_entry(e, staged);
                 }
             }
             KeyCode::Char('o') | KeyCode::Char('e') => {
@@ -1162,7 +1244,7 @@ Conflicts    open the file and use :conflict ours|theirs|both, then stage it; A 
             }
             KeyCode::Char('C') => {
                 let n = pr.number;
-                self.git_network(&format!("Check out #{n}"), move |_| {
+                self.git_network(&format!("Check out #{n}"), None, move |_| {
                     ez_git::github::checkout_pr(&root, n).map(|_| format!("checked out #{n}"))
                 });
             }
@@ -1357,7 +1439,7 @@ Conflicts    open the file and use :conflict ours|theirs|both, then stage it; A 
             }
             GitPick::PrMerge(n, method) => {
                 let root = self.root.clone();
-                self.git_network(&format!("Merge #{n}"), move |_| {
+                self.git_network(&format!("Merge #{n}"), None, move |_| {
                     ez_git::github::merge_pr(&root, n, method).map(|_| format!("merged #{n}"))
                 });
                 self.git.prs = None;
@@ -1390,14 +1472,14 @@ Conflicts    open the file and use :conflict ours|theirs|both, then stage it; A 
                     return;
                 }
                 let root = self.root.clone();
-                self.git_network("Create pull request", move |_| {
+                self.git_network("Create pull request", None, move |_| {
                     ez_git::github::create_pr(&root, &input, "", None, false)
                 });
                 self.git.prs = None;
             }
             GitPrompt::Review(n, action) => {
                 let root = self.root.clone();
-                self.git_network(&format!("Review #{n}"), move |_| {
+                self.git_network(&format!("Review #{n}"), None, move |_| {
                     ez_git::github::review_pr(&root, n, action, &input).map(|_| format!("{action} sent"))
                 });
             }
@@ -1411,6 +1493,32 @@ Conflicts    open the file and use :conflict ours|theirs|both, then stage it; A 
                         });
                     }
                     _ => self.err("Usage: <name> <url>"),
+                }
+            }
+            GitPrompt::HttpsUser => {
+                if input.is_empty() {
+                    self.git.pending_net = None;
+                    return;
+                }
+                self.git.last_https_user = input.clone();
+                self.overlay = Overlay::Prompt(Prompt {
+                    title: format!("Git HTTPS token / password for {input}"),
+                    input: LineInput::default(),
+                    action: PromptAction::Git(GitPrompt::HttpsPass(input)),
+                });
+            }
+            GitPrompt::HttpsPass(user) => {
+                let pass = input;
+                if pass.is_empty() {
+                    self.git.pending_net = None;
+                    return;
+                }
+                self.git.https_creds = Some((user, pass));
+                match self.git.pending_net.take() {
+                    Some(PendingGitNet::Fetch) => self.git_fetch(),
+                    Some(PendingGitNet::Pull(rebase)) => self.git_pull(rebase),
+                    Some(PendingGitNet::Push(force)) => self.git_push(force),
+                    None => {}
                 }
             }
         }
@@ -1842,6 +1950,22 @@ Conflicts    open the file and use :conflict ours|theirs|both, then stage it; A 
                 }
             }
             GitHit::Check(i) => self.git_toggle_entry(i),
+            GitHit::CheckHeader(staged) => {
+                if staged {
+                    self.git_do("Unstaged all changes", |r| r.unstage_all().map(|_| String::new()));
+                } else {
+                    self.git_do("Staged all changes", |r| r.stage_all().map(|_| String::new()));
+                }
+                self.git_skip_header(1);
+                self.git_load_diff();
+            }
+            GitHit::DiscardEntry(i) => {
+                self.git.focus = GitFocus::List;
+                self.git.set_sel(i);
+                self.git_load_diff();
+                self.git_discard_entry(i);
+            }
+            GitHit::FileDiscard(fi) => self.git_discard_file(fi),
             GitHit::DiffRow(i) => {
                 self.git.focus = GitFocus::Diff;
                 self.git.diff_cursor = i;
@@ -1873,6 +1997,62 @@ Conflicts    open the file and use :conflict ours|theirs|both, then stage it; A 
             GitHit::Diff => self.git.focus = GitFocus::Diff,
         }
         let _ = (x, y);
+    }
+
+    pub fn git_context_menu_items(&mut self, h: GitHit) -> Vec<(String, String, crate::ui::MenuAction)> {
+        if !self.git.open || self.git.tab != GitTab::Changes {
+            return Vec::new();
+        }
+        let row = match h {
+            GitHit::Row(i) | GitHit::Check(i) | GitHit::DiscardEntry(i) => i,
+            _ => return Vec::new(),
+        };
+        let rows = self.git.change_rows();
+        let Some(ChangeRow::Entry { idx, staged }) = rows.get(row).cloned() else {
+            return Vec::new();
+        };
+        let Some(e) = self.git.status.as_ref().map(|s| s.entries[idx].clone()) else {
+            return Vec::new();
+        };
+        self.git.focus = GitFocus::List;
+        self.git.set_sel(row);
+        self.git_load_diff();
+        let mut items = Vec::new();
+        if !e.is_conflicted() {
+            items.push((
+                if staged { "Unstage file".into() } else { "Stage file".into() },
+                "Space".into(),
+                crate::ui::MenuAction::Git(GitMenuAction::ToggleEntry(row)),
+            ));
+            if !staged {
+                let label = if e.worktree == FileState::Untracked {
+                    "Delete untracked file...".into()
+                } else {
+                    "Discard changes...".into()
+                };
+                items.push((label, "d".into(), crate::ui::MenuAction::Git(GitMenuAction::DiscardEntry(row))));
+            }
+        }
+        items.push(("Open file".into(), "o".into(), crate::ui::MenuAction::Git(GitMenuAction::OpenEntry(row))));
+        items.push(("Stage all".into(), "S".into(), crate::ui::MenuAction::Git(GitMenuAction::StageAll)));
+        items.push(("Unstage all".into(), "U".into(), crate::ui::MenuAction::Git(GitMenuAction::UnstageAll)));
+        items
+    }
+
+    pub fn git_menu_action(&mut self, action: GitMenuAction) {
+        match action {
+            GitMenuAction::ToggleEntry(i) => self.git_toggle_entry(i),
+            GitMenuAction::DiscardEntry(i) => self.git_discard_entry(i),
+            GitMenuAction::OpenEntry(i) => {
+                self.git_changes_key(Key::char('o'), i);
+            }
+            GitMenuAction::StageAll => {
+                self.git_do("Staged all changes", |r| r.stage_all().map(|_| String::new()));
+            }
+            GitMenuAction::UnstageAll => {
+                self.git_do("Unstaged all changes", |r| r.unstage_all().map(|_| String::new()));
+            }
+        }
     }
 
     pub fn git_scroll(&mut self, h: GitHit, down: bool) {
@@ -2137,13 +2317,22 @@ fn draw_changes(f: &mut Frame, app: &mut App, r: Rect) {
         let rect = Rect { x: r.x, y, width: r.width, height: 1 };
         fill(f.buffer_mut(), rect, style);
         match row {
-            ChangeRow::Header(h) => {
+            ChangeRow::Header { title, staged } => {
+                let title_x = match staged {
+                    Some(s) => {
+                        let (chk, fg) = if *s { (" ☑ ", t.git_added) } else { (" ☐ ", t.fg) };
+                        put_str(f.buffer_mut(), r.x, y, chk, 3, Style::default().bg(t.bg).fg(fg));
+                        app.hits.push(rect, Hit::Git(GitHit::CheckHeader(*s)));
+                        r.x + 3
+                    }
+                    None => r.x + 1,
+                };
                 put_str(
                     f.buffer_mut(),
-                    r.x + 1,
+                    title_x,
                     y,
-                    h,
-                    r.width.saturating_sub(1),
+                    title,
+                    (r.x + r.width).saturating_sub(title_x),
                     Style::default().bg(t.bg).fg(t.dim).add_modifier(Modifier::BOLD),
                 );
             }
@@ -2157,7 +2346,7 @@ fn draw_changes(f: &mut Frame, app: &mut App, r: Rect) {
                 } else {
                     " ☐ "
                 };
-                let check_style = style.fg(if *staged { t.git_added } else { t.dim });
+                let check_style = style.fg(if *staged { t.git_added } else { t.fg });
                 put_str(f.buffer_mut(), r.x, y, check, 3, check_style);
                 app.hits.push(Rect { x: r.x, y, width: 3, height: 1 }, Hit::Git(GitHit::Check(i)));
                 let state = if *staged { e.index } else { e.worktree };
@@ -2168,21 +2357,38 @@ fn draw_changes(f: &mut Frame, app: &mut App, r: Rect) {
                     FileState::Conflicted => t.warning,
                     _ => t.git_modified,
                 };
+                let can_discard = !*staged && !e.is_conflicted() && r.width >= 10;
+                let right_pad = if can_discard { 6 } else { 3 };
                 let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let dir = e.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                let mut x = put_str(f.buffer_mut(), r.x + 3, y, &name, r.width.saturating_sub(6), style);
+                let mut x = put_str(f.buffer_mut(), r.x + 3, y, &name, r.width.saturating_sub(3 + right_pad), style);
                 if let Some(o) = &e.orig_path {
                     x = put_str(
                         f.buffer_mut(),
                         x,
                         y,
                         &format!(" ← {}", o.display()),
-                        (r.x + r.width).saturating_sub(x + 3),
+                        (r.x + r.width).saturating_sub(x + right_pad),
                         style.fg(t.dim),
                     );
                 }
-                if !dir.is_empty() {
-                    put_str(f.buffer_mut(), x + 1, y, &dir, (r.x + r.width).saturating_sub(x + 4), style.fg(t.dim));
+                if !dir.is_empty() && x + 1 + right_pad < r.x + r.width {
+                    put_str(
+                        f.buffer_mut(),
+                        x + 1,
+                        y,
+                        &dir,
+                        (r.x + r.width).saturating_sub(x + 1 + right_pad),
+                        style.fg(t.dim),
+                    );
+                }
+                if can_discard {
+                    let dx = r.x + r.width - 4;
+                    put_str(f.buffer_mut(), dx, y, "✕", 1, style.fg(t.git_deleted));
+                    app.hits.push(
+                        Rect { x: dx.saturating_sub(1), y, width: 2, height: 1 },
+                        Hit::Git(GitHit::DiscardEntry(i)),
+                    );
                 }
                 put_str(
                     f.buffer_mut(),
@@ -2442,12 +2648,16 @@ fn draw_diff(f: &mut Frame, app: &mut App, r: Rect) {
     fill(f.buffer_mut(), head, Style::default().bg(t.status_bg));
     let (added, removed) = app.git.diff.iter().fold((0, 0), |(a, d), fd| (a + fd.added, d + fd.removed));
     let stats = if added + removed > 0 { format!("  +{added} -{removed}") } else { String::new() };
+    let can_discard_file =
+        app.git.tab == GitTab::Changes && app.git.diff_editable && !app.git.diff_staged && !app.git.diff.is_empty();
+    let btn_label = " Discard file ";
+    let btn_reserve = if can_discard_file { btn_label.chars().count() as u16 + 2 } else { 0 };
     let x = put_str(
         f.buffer_mut(),
         r.x + 1,
         r.y,
         &app.git.diff_title,
-        r.width.saturating_sub(stats.len() as u16 + 2),
+        r.width.saturating_sub(stats.len() as u16 + btn_reserve + 2),
         Style::default().bg(t.status_bg).fg(t.fg).add_modifier(Modifier::BOLD),
     );
     put_str(
@@ -2455,9 +2665,15 @@ fn draw_diff(f: &mut Frame, app: &mut App, r: Rect) {
         x,
         r.y,
         &stats,
-        (r.x + r.width).saturating_sub(x),
+        (r.x + r.width).saturating_sub(x + btn_reserve),
         Style::default().bg(t.status_bg).fg(t.dim),
     );
+    if can_discard_file && r.width > btn_reserve + 4 {
+        let bw = btn_label.chars().count() as u16;
+        let bx = r.x + r.width - bw - 1;
+        put_str(f.buffer_mut(), bx, r.y, btn_label, bw, Style::default().bg(t.border).fg(t.git_deleted));
+        app.hits.push(Rect { x: bx, y: r.y, width: bw, height: 1 }, Hit::Git(GitHit::FileDiscard(0)));
+    }
     let body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
     let rows = app.git.diff_rows();
     let h = body.height as usize;
@@ -2655,14 +2871,34 @@ pub fn status_branch(app: &App) -> Option<String> {
     Some(s)
 }
 
+fn is_git_auth_error(msg: &str) -> bool {
+    let low = msg.to_lowercase();
+    low.contains("could not read username")
+        || low.contains("username not found")
+        || low.contains("could not read password")
+        || low.contains("terminal prompts disabled")
+        || low.contains("authentication failed")
+        || low.contains("invalid username or token")
+        || low.contains("invalid username or password")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::wrap_words;
+    use super::{is_git_auth_error, wrap_words};
 
     #[test]
     fn wraps_on_word_boundaries() {
         assert_eq!(wrap_words("please run: gh auth login", 12), ["please run:", "gh auth", "login"]);
         assert_eq!(wrap_words("abcdefghij xy", 4), ["abcd", "efgh", "ij", "xy"]);
         assert!(wrap_words("   ", 5).is_empty());
+    }
+
+    #[test]
+    fn detects_https_auth_errors() {
+        assert!(is_git_auth_error(
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+        ));
+        assert!(is_git_auth_error("Username not found for https://github.com"));
+        assert!(!is_git_auth_error("error: failed to push some refs"));
     }
 }

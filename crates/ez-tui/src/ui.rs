@@ -254,6 +254,7 @@ pub enum MenuAction {
     Rename(PathBuf),
     Delete(PathBuf),
     CopyPath(PathBuf),
+    Git(crate::git_ui::GitMenuAction),
 }
 
 pub struct ContextMenu {

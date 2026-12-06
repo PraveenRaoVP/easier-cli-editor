@@ -798,7 +798,11 @@ impl Repo {
 
     /// `git fetch --prune` (None = all remotes).
     pub fn fetch(&self, remote: Option<&str>) -> Result<String> {
-        let cmd = self.git().network(&self.root).args(["fetch", "--prune"]);
+        self.fetch_with(remote, None)
+    }
+
+    pub fn fetch_with(&self, remote: Option<&str>, auth: Option<&(String, String)>) -> Result<String> {
+        let cmd = self.git().network(&self.root).https_auth(auth, &self.root).args(["fetch", "--prune"]);
         match remote {
             Some(r) => cmd.arg(r),
             None => cmd.arg("--all"),
@@ -808,7 +812,11 @@ impl Repo {
 
     /// `git pull --ff-only`, or `--rebase` (rebase conflicts are Ok, state becomes Rebasing).
     pub fn pull(&self, rebase: bool) -> Result<String> {
-        let cmd = self.git().network(&self.root).env("GIT_EDITOR", "true");
+        self.pull_with(rebase, None)
+    }
+
+    pub fn pull_with(&self, rebase: bool, auth: Option<&(String, String)>) -> Result<String> {
+        let cmd = self.git().network(&self.root).https_auth(auth, &self.root).env("GIT_EDITOR", "true");
         if rebase {
             self.run_conflict_ok(cmd.args(["pull", "--rebase"]), true)
         } else {
@@ -817,7 +825,18 @@ impl Repo {
     }
 
     pub fn push(&self, remote: &str, branch: &str, set_upstream: bool, force_with_lease: bool) -> Result<String> {
-        let mut cmd = self.git().network(&self.root).arg("push");
+        self.push_with(remote, branch, set_upstream, force_with_lease, None)
+    }
+
+    pub fn push_with(
+        &self,
+        remote: &str,
+        branch: &str,
+        set_upstream: bool,
+        force_with_lease: bool,
+        auth: Option<&(String, String)>,
+    ) -> Result<String> {
+        let mut cmd = self.git().network(&self.root).https_auth(auth, &self.root).arg("push");
         if set_upstream {
             cmd = cmd.arg("--set-upstream");
         }
