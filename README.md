@@ -54,12 +54,32 @@ any moment.
 
 ## Build and run
 
+Requirements to build from source: **Rust >= 1.85** (edition 2024) and a **C compiler** (`cc`/`gcc`/`clang`, for bundled tree-sitter grammars and SQLite).
+
 ```sh
-cargo build --release
+make doctor                         # verify toolchain & optional runtime tools
+make                                # build release binary at target/release/ez
+make install                        # install `ez` to ~/.local/bin (override with PREFIX=/usr/local)
+./install.sh                        # one-step check + release build + install
+```
+
+Or using Cargo directly:
+
+```sh
+cargo build --release --locked
 ./target/release/ez                 # current folder as workspace
 ./target/release/ez ~/code/my-api   # a folder
 ./target/release/ez src/Main.java   # a file; its project root becomes the workspace
-cargo install --path crates/ez-tui  # install `ez` into ~/.cargo/bin
+cargo install --path crates/ez-tui --locked
+```
+
+### Deploying to another machine
+
+Run `make dist` to produce a portable archive (`dist/ez-<version>-<target>.tar.gz`) containing the release binary and `install.sh`. On any compatible machine (no Rust toolchain needed):
+
+```sh
+tar -xzf ez-*.tar.gz
+cd ez-* && ./install.sh             # installs to ~/.local/bin (or PREFIX=/usr/local ./install.sh)
 ```
 
 Inside ez: **F1** command palette · **Ctrl-P** open file · **F2** switch interaction
