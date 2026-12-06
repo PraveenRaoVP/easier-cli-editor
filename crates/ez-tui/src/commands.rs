@@ -53,6 +53,22 @@ pub const COMMANDS: &[CommandSpec] = &[
     cmd!("workspace", ["ws", "cd"], "[path]", "Open a folder as the workspace"),
     cmd!("recent", ["workspaces"], "", "Switch to a recent workspace"),
     cmd!("newfile", ["touch"], "name", "Create a file in the workspace"),
+    cmd!("http", ["send"], "[send|cancel|list|curl|save|clear]", "Send the HTTP request under the cursor"),
+    cmd!("httpenv", [], "[name|none]", "Choose the HTTP client environment"),
+    cmd!("httpimport", [], "curl <cmd>|openapi <file>|postman <file>", "Import requests into a .http file"),
+    cmd!("db", ["database"], "[connection]", "Database explorer sidebar"),
+    cmd!("dbuse", [], "[connection]", "Connection that SQL buffers run on"),
+    cmd!("sql", [], "[all|explain|cancel]", "Run the SQL statement under the cursor"),
+    cmd!("dbexport", [], "[file.csv|json|sql]", "Export the query result"),
+    cmd!("dbedit", [], "", "Edit the workspace database connections"),
+    cmd!("debug", [], "[config|attach|stop|restart|pause]", "Start debugging, or continue (F5)"),
+    cmd!("break", ["breakpoint"], "[condition|hits <n>]", "Toggle a breakpoint, or set its condition (F9)"),
+    cmd!("logpoint", [], "message", "Log a message instead of stopping ({expr} interpolates)"),
+    cmd!("breakclear", [], "", "Remove all breakpoints"),
+    cmd!("watch", [], "expression", "Add a watch expression"),
+    cmd!("eval", [], "expression", "Evaluate in the debugger"),
+    cmd!("debuginit", [], "", "Write a starter .ez/launch.toml"),
+    cmd!("newproject", ["scaffold"], "[template]", "New project from a template"),
     cmd!("mkdir", [], "name", "Create a folder in the workspace"),
     cmd!("rename", ["mv"], "newname", "Rename the current file"),
     cmd!("delete", ["rm"], "", "Delete the current file"),
@@ -62,6 +78,40 @@ pub const COMMANDS: &[CommandSpec] = &[
     cmd!("config", [], "[workspace]", "Edit the global (or workspace) settings"),
     cmd!("theme", ["colorscheme", "colo"], "tokyonight|terminal", "Change the colour theme"),
     cmd!("palette", [], "", "Open the command palette (F1)"),
+    cmd!("lsp", ["LspInfo"], "", "Show language server status"),
+    cmd!("definition", ["def"], "", "Go to definition (gd)"),
+    cmd!("references", ["refs"], "", "Find references (gr)"),
+    cmd!("implementation", ["impl"], "", "Go to implementation"),
+    cmd!("hover", [], "", "Show documentation for the symbol under the cursor (K)"),
+    cmd!("renamesymbol", ["rn"], "[newname]", "Rename the symbol under the cursor in all files (gR)"),
+    cmd!("codeaction", ["ca"], "", "Quick fixes and refactorings (ga)"),
+    cmd!("format", ["fmt"], "", "Format the document with the language server"),
+    cmd!("problems", ["diagnostics", "copen"], "", "Show the Problems panel (Alt-M)"),
+    cmd!("output", [], "", "Show the Output panel"),
+    cmd!("panel", [], "", "Toggle the bottom panel (Alt-J)"),
+    cmd!("terminal", ["term"], "[shell]", "Open a new terminal (Alt-T focuses the terminal)"),
+    cmd!("termsplit", ["vterm"], "", "Open a terminal beside the current one"),
+    cmd!("shell", ["shells"], "", "Open a terminal with a chosen shell"),
+    cmd!("grep", ["rg", "search"], "[pattern]", "Search the whole project (Alt-F)"),
+    cmd!("task", ["run"], "[name]", "Run a task (! repeats the last one)"),
+    cmd!("taskinit", [], "", "Write a starter .ez/tasks.toml from detected tasks"),
+    cmd!("session", [], "save|restore|forget", "Save, restore or forget the workspace session"),
+    cmd!("docker", ["containers"], "[containers|compose|images|volumes|networks]", "Container and compose manager"),
+    cmd!("compose", [], "up|down|logs|ps", "Docker Compose for this workspace"),
+    cmd!("profile", [], "[name|none]", "Pick the environment profile for terminals, tasks and compose"),
+    cmd!("fold", ["foldtoggle"], "", "Toggle the fold at the cursor (za)"),
+    cmd!("foldall", ["foldclose"], "", "Close all folds (zM)"),
+    cmd!("unfoldall", ["foldopen"], "", "Open all folds (zR)"),
+    cmd!("git", ["G"], "", "Open the Git view (Alt-G)"),
+    cmd!("commit", [], "[message]", "Commit staged changes (! amends)"),
+    cmd!("push", [], "", "Push the current branch (! force-with-lease)"),
+    cmd!("pull", [], "", "Pull the current branch (! rebases)"),
+    cmd!("fetch", [], "", "Fetch all remotes"),
+    cmd!("branch", ["branches"], "[name]", "Switch branch, or create one with a name"),
+    cmd!("stash", [], "[message]", "Stash changes (! includes untracked files)"),
+    cmd!("blame", [], "", "Show who last changed each line"),
+    cmd!("conflict", [], "ours|theirs|both|base", "Resolve the merge conflict under the cursor"),
+    cmd!("pr", ["prs"], "[create]", "GitHub pull requests (needs gh)"),
     cmd!("help", ["h"], "", "Show the key reference"),
 ];
 
@@ -414,6 +464,99 @@ impl App {
                 }
             }
             "palette" => self.open_palette(),
+            "lsp" => self.lsp_status_report(),
+            "definition" => self.lsp_request(ez_input::LspRequest::Definition),
+            "references" => self.lsp_request(ez_input::LspRequest::References),
+            "implementation" => self.lsp_request(ez_input::LspRequest::Implementation),
+            "hover" => self.lsp_request(ez_input::LspRequest::Hover),
+            "codeaction" => self.lsp_request(ez_input::LspRequest::CodeAction),
+            "format" => self.lsp_request(ez_input::LspRequest::Format),
+            "renamesymbol" => {
+                if args.is_empty() {
+                    self.lsp_request(ez_input::LspRequest::Rename);
+                } else {
+                    self.lsp_rename(args);
+                }
+            }
+            "problems" => self.show_panel(crate::panel::PanelTab::Problems, true),
+            "output" => self.show_panel(crate::panel::PanelTab::Output, true),
+            "panel" => self.toggle_panel(),
+            "terminal" => {
+                let shell = (!args.is_empty()).then(|| args.to_string());
+                self.new_terminal(shell, None, None);
+                self.show_panel(crate::panel::PanelTab::Terminal, true);
+            }
+            "termsplit" => self.split_terminal(),
+            "shell" => self.pick_shell(),
+            "grep" => self.open_search((!args.is_empty()).then_some(args)),
+            "task" => {
+                if bang {
+                    self.rerun_last_task();
+                } else if args.is_empty() {
+                    self.open_tasks();
+                } else {
+                    self.run_task(args);
+                }
+            }
+            "taskinit" => self.task_init(),
+            "docker" => {
+                use crate::docker_ui::DockerTab as T;
+                let tab = match args {
+                    "" => None,
+                    "containers" | "ps" => Some(T::Containers),
+                    "compose" => Some(T::Compose),
+                    "images" => Some(T::Images),
+                    "volumes" => Some(T::Volumes),
+                    "networks" => Some(T::Networks),
+                    _ => return self.err(format!("E475: Invalid argument: {args}")),
+                };
+                self.open_docker(tab);
+            }
+            "compose" => self.compose_command(args),
+            "newproject" => self.new_project(args),
+            "debug" => self.debug_command(args),
+            "break" => self.break_command(args),
+            "logpoint" => {
+                if args.is_empty() {
+                    return self.err("E471: Argument required");
+                }
+                self.debug_toggle_breakpoint(None, Some(args.to_string()));
+            }
+            "breakclear" => self.debug_clear_breakpoints(),
+            "watch" => self.debug_add_watch(args),
+            "eval" => {
+                self.debug_eval(args);
+                self.show_panel(crate::panel::PanelTab::Console, false);
+            }
+            "debuginit" => self.debug_init(),
+            "db" => self.open_db(args),
+            "dbuse" => self.db_use(args),
+            "sql" => self.sql_command(args),
+            "dbexport" => self.db_export(args),
+            "dbedit" => self.db_edit_config(),
+            "http" => self.http_command(args),
+            "httpenv" => self.http_env_command(args),
+            "httpimport" => self.http_import(args),
+            "profile" => self.profile_command(args),
+            "session" => match args {
+                "save" | "" => {
+                    self.save_session();
+                    self.msg("Session saved");
+                }
+                "restore" => {
+                    if !self.restore_session() {
+                        self.err("No saved session for this workspace");
+                    }
+                }
+                "forget" => self.forget_session(),
+                _ => self.err("E475: Invalid argument: use save, restore or forget"),
+            },
+            "fold" => self.fold_cmd(ez_input::FoldCmd::Toggle),
+            "foldall" => self.fold_cmd(ez_input::FoldCmd::CloseAll),
+            "unfoldall" => self.fold_cmd(ez_input::FoldCmd::OpenAll),
+            "git" | "commit" | "push" | "pull" | "fetch" | "branch" | "stash" | "blame" | "conflict" | "pr" => {
+                self.git_command(spec.name, args, bang)
+            }
             "help" => {
                 self.open_scratch("[Help] keys.md", crate::HELP_TEXT, Some("markdown"));
             }
@@ -448,6 +591,7 @@ impl App {
     }
 
     fn goto_line(&mut self, line: usize) {
+        self.push_jump_here();
         let Some(doc) = self.editor.doc() else { return };
         let rope = doc.rope().clone();
         let last = text::line_count(&rope) - 1;
@@ -609,6 +753,8 @@ impl App {
                 "noautoindent" | "noai" => e.auto_indent = false,
                 "cursorline" | "cul" => e.cursorline = true,
                 "nocursorline" | "nocul" => e.cursorline = false,
+                "wrap" => e.wrap = true,
+                "nowrap" => e.wrap = false,
                 "scrolloff" | "so" => e.scrolloff = num.unwrap_or(0),
                 "autocomplete" => e.autocomplete = true,
                 "noautocomplete" => e.autocomplete = false,

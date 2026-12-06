@@ -1,0 +1,12 @@
+[tasks.install]
+command = "npm install"
+group = "build"
+
+[tasks.start]
+command = "npm start"
+group = "run"
+description = "ng serve on http://localhost:4200"
+
+[tasks.build]
+command = "npm run build"
+group = "build"

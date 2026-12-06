@@ -13,6 +13,7 @@ struct Harness {
     sticky: Option<usize>,
     vim: VimEngine,
     effects: Vec<Effect>,
+    settings: EditSettings,
 }
 
 impl Harness {
@@ -27,7 +28,15 @@ impl Harness {
             sticky: None,
             vim: VimEngine::new(),
             effects: Vec::new(),
+            settings: EditSettings { tab_width: 4, expand_tab: true, auto_indent: true, line_comment: None },
         }
+    }
+
+    /// A harness whose language uses `//` line comments.
+    fn commented(input: &str) -> Self {
+        let mut h = Harness::new(input);
+        h.settings.line_comment = Some("//");
+        h
     }
 
     fn keys(&mut self, keys: &str) -> &mut Self {
@@ -39,7 +48,7 @@ impl Harness {
                 search: &mut self.search,
                 sticky_col: &mut self.sticky,
                 view: ViewInfo { top: 0, height: 10 },
-                settings: EditSettings { tab_width: 4, expand_tab: true, auto_indent: true },
+                settings: self.settings,
             };
             let fx = self.vim.handle_key(k, &mut ctx);
             self.effects.extend(fx);
@@ -58,6 +67,11 @@ impl Harness {
 
 fn t(input: &str, keys: &str) -> String {
     Harness::new(input).keys(keys).show()
+}
+
+/// Like [`t`] with `//` as the line-comment token.
+fn tc(input: &str, keys: &str) -> String {
+    Harness::commented(input).keys(keys).show()
 }
 
 #[test]
@@ -253,4 +267,244 @@ fn effects() {
     let mut h = Harness::new("|a");
     h.keys("ZZ<C-w>v");
     assert_eq!(h.effects, vec![Effect::Command("x".into()), Effect::Window(crate::WindowCmd::SplitVertical)]);
+}
+
+#[test]
+fn fold_and_jump_effects() {
+    use crate::{FoldCmd, JumpTarget};
+    let mut h = Harness::new("|a");
+    h.keys("zczozazRzM");
+    assert_eq!(
+        h.effects,
+        vec![
+            Effect::Fold(FoldCmd::Close),
+            Effect::Fold(FoldCmd::Open),
+            Effect::Fold(FoldCmd::Toggle),
+            Effect::Fold(FoldCmd::OpenAll),
+            Effect::Fold(FoldCmd::CloseAll),
+        ]
+    );
+    let mut h = Harness::new("|a");
+    h.keys("]d[c");
+    assert_eq!(
+        h.effects,
+        vec![
+            Effect::Jump { target: JumpTarget::Diagnostic, forward: true },
+            Effect::Jump { target: JumpTarget::GitHunk, forward: false },
+        ]
+    );
+    // zz still centres and the text is untouched.
+    let mut h = Harness::new("|a");
+    h.keys("zz");
+    assert_eq!(h.effects, vec![Effect::Scroll(crate::Scroll::CursorCenter)]);
+    assert_eq!(h.doc.text(), "a");
+}
+
+#[test]
+fn comment_toggling() {
+    assert_eq!(tc("    fo|o\n", "gcc"), "    // fo|o\n");
+    assert_eq!(tc("    // fo|o", "gcc"), "    fo|o");
+    assert_eq!(tc("  //|x", "gcc"), "  |x");
+    // Minimum indentation, blank lines untouched.
+    assert_eq!(tc("|a\n\n  b\nc", "gcG"), "// |a\n\n//   b\n// c");
+    assert_eq!(tc("|    a\n  b", "gcj"), "|  //   a\n  // b");
+    // Mixed commented and plain lines: comment everything.
+    assert_eq!(tc("|// a\nb", "gcj"), "// |// a\n// b");
+    assert_eq!(tc("|// a\n\n// b", "gcG"), "|a\n\nb");
+    assert_eq!(tc("|a\nb\nc", "2gcc"), "// |a\n// b\nc");
+    assert_eq!(tc("|a\nb\nc", "gcgc"), "// |a\nb\nc");
+    assert_eq!(tc("a\n|b\nc", "Vjgc"), "a\n// |b\n// c");
+    assert_eq!(tc("a\nb|c\nd", "vjgc"), "a\n// b|c\n// d");
+    // gc{motion} from below leaves the cursor on the first line.
+    assert_eq!(tc("a\n|b", "gck"), "// |a\n// b");
+    // Dot repeat and a single undo step.
+    assert_eq!(tc("|a\nb", "gccj."), "// a\n// |b");
+    assert_eq!(tc("|a\nb", "Vjgcu"), "|a\nb");
+    assert_eq!(tc("|a\nb\nc", "gcjuu"), "|a\nb\nc");
+}
+
+#[test]
+fn comment_toggling_unsupported() {
+    let mut h = Harness::new("|a");
+    h.keys("gcc");
+    assert_eq!(h.doc.text(), "a");
+    assert_eq!(h.effects, vec![Effect::Message(crate::ops::NO_COMMENTS.into())]);
+}
+
+#[test]
+fn local_marks() {
+    assert_eq!(t("a\n|b\nc", "majjd'a"), "|a");
+    assert_eq!(t("ab|cd\nxy", "majd`a"), "ab|y");
+    assert_eq!(t("  fo|o\nbar", "maj'a"), "  |foo\nbar");
+    assert_eq!(t("  fo|o\nbar", "maj`a"), "  fo|o\nbar");
+    assert_eq!(t("a\nb\n|c", "magg`a"), "a\nb\n|c");
+    // Marks follow edits made above them and undo.
+    assert_eq!(t("a\n|b", "mbggOx<Esc>'b"), "x\na\n|b");
+    assert_eq!(t("a\n|b", "mbggOx<Esc>u'b"), "a\n|b");
+    assert_eq!(t("x\n|b", "mbggdd`b"), "|b");
+    assert_eq!(t("a\n|b\nc", "majy'a"), "a\n|b\nc");
+    let mut h = Harness::new("|a");
+    h.keys("'z");
+    assert_eq!(h.effects, vec![Effect::Error("E20: Mark not set".into())]);
+    let mut h = Harness::new("|a");
+    h.keys("d`q");
+    assert_eq!(h.doc.text(), "a");
+    assert_eq!(h.effects, vec![Effect::Error("E20: Mark not set".into())]);
+}
+
+#[test]
+fn context_and_visual_marks() {
+    assert_eq!(t("|a\nb\nc", "G''"), "|a\nb\nc");
+    assert_eq!(t("|a\nb\nc", "G''''"), "a\nb\n|c");
+    assert_eq!(t("|a\nb\nc", "G``"), "|a\nb\nc");
+    assert_eq!(t("|ab\ncd\nef", "vjl<Esc>gg`>"), "ab\nc|d\nef");
+    assert_eq!(t("ab\nc|d\nef", "vk<Esc>G`<"), "a|b\ncd\nef");
+    assert_eq!(t("ab\n  c|d\nef", "Vj<Esc>gg'<"), "ab\n  |cd\nef");
+    assert_eq!(t("ab\n|cd\nef", "Vj<Esc>gg`>"), "ab\ncd\ne|f");
+    assert_eq!(t("|a\nb\nc\nd", "jVj<Esc>ggd'>"), "|d");
+}
+
+#[test]
+fn global_marks_are_effects() {
+    let mut h = Harness::new("a\n|b");
+    h.keys("mA");
+    assert_eq!(h.effects, vec![Effect::SetGlobalMark { mark: 'A', pos: 2 }]);
+    let mut h = Harness::new("a\n|b");
+    h.keys("'B`C");
+    assert_eq!(
+        h.effects,
+        vec![
+            Effect::PushJump(2),
+            Effect::GotoGlobalMark { mark: 'B', exact: false },
+            Effect::PushJump(2),
+            Effect::GotoGlobalMark { mark: 'C', exact: true },
+        ]
+    );
+}
+
+#[test]
+fn jump_list_effects() {
+    let mut h = Harness::new("|a\nb\nc");
+    h.keys("Gjkgg");
+    assert_eq!(h.effects, vec![Effect::PushJump(0), Effect::PushJump(2)]);
+    let mut h = Harness::new("|a\nb");
+    h.keys("3<C-o><Tab><C-i>2<C-i>");
+    assert_eq!(h.effects, vec![Effect::JumpOlder(3), Effect::JumpNewer(1), Effect::JumpNewer(1), Effect::JumpNewer(2)]);
+    let mut h = Harness::new("|(a)");
+    h.keys("%/");
+    assert_eq!(h.effects, vec![Effect::PushJump(0), Effect::PushJump(2), Effect::OpenSearch { forward: true }]);
+    // A failed search is not a jump.
+    let mut h = Harness::new("|foo");
+    h.search.set("zzz", true);
+    h.keys("n");
+    assert_eq!(h.effects, vec![Effect::Error("Pattern not found: zzz".into())]);
+    // Operators with jump motions do not touch the jump list.
+    let mut h = Harness::new("|a\nb");
+    h.keys("dG");
+    assert!(h.effects.is_empty());
+    // A jump in Visual mode records the jump too.
+    let mut h = Harness::new("|a\nb");
+    h.keys("vG");
+    assert_eq!(h.effects, vec![Effect::PushJump(0)]);
+}
+
+#[test]
+fn block_visual_basics() {
+    let mut h = Harness::new("|abc\ndef");
+    h.keys("<C-v>");
+    assert_eq!(h.vim.mode_name(), "V-BLOCK");
+    h.keys("jl");
+    assert_eq!(h.sel.ranges(), &[Range::new(0, 1), Range::new(4, 5)]);
+    h.keys("<Esc>");
+    assert_eq!(h.vim.mode_name(), "NORMAL");
+    assert_eq!(h.show(), "abc\nd|ef");
+    assert_eq!(t("|abc\ndef\nghi", "<C-v>jld"), "|c\nf\nghi");
+    assert_eq!(t("|abcd\nx\nabcd", "<C-v>jjlld"), "|d\n\nd");
+    assert_eq!(t("a|bcd\nx\nabcd", "<C-v>jjld"), "a|d\nx\nad");
+    assert_eq!(t("|ab\nabcd\nabc", "<C-v>jj$d"), "|\n\n");
+    assert_eq!(t("a|bcd\nefgh", "<C-v>jD"), "|a\ne");
+    assert_eq!(t("|abc\ndef", "<C-v>jlo<Esc>"), "|abc\ndef");
+    assert_eq!(t("|abc\ndef", "<C-v>jlO<Esc>"), "abc\n|def");
+    assert_eq!(t("|abc\ndef", "<C-v>jlOd"), "|c\nf");
+    // Switching between Visual modes keeps the corners.
+    assert_eq!(t("|abc\ndef", "<C-v>jlvd"), "|f");
+    assert_eq!(t("|abc\ndef", "vjl<C-v>d"), "|c\nf");
+}
+
+#[test]
+fn block_visual_operators() {
+    assert_eq!(t("|abc\ndef", "<C-v>jlrx"), "|xxc\nxxf");
+    assert_eq!(t("|abc\ndef", "<C-v>jlU"), "|ABc\nDEf");
+    assert_eq!(t("|ABC\nDEF", "<C-v>jlu"), "|abC\ndeF");
+    assert_eq!(t("|abc\ndef", "<C-v>jl~"), "|ABc\nDEf");
+    assert_eq!(t("|abc\nabc", "<C-v>jl>"), "|    abc\n    abc");
+    assert_eq!(t("a|bc\nabc", "<C-v>j>"), "a|    bc\na    bc");
+    assert_eq!(t("a|    bc\na    bc", "<C-v>j<"), "a|bc\nabc");
+    assert_eq!(t("|a\nb\nc", "<C-v>jJ"), "a| b\nc");
+    assert_eq!(t("|abc\ndef", "<C-v>jlcX<Esc>"), "|Xc\nXf");
+    assert_eq!(tc("a|b\ncd\nef", "<C-v>jgc"), "// a|b\n// cd\nef");
+    let mut h = Harness::new("|abc\ndef");
+    h.keys("<C-v>jlcX<Esc>u");
+    assert_eq!(h.show(), "|abc\ndef");
+}
+
+#[test]
+fn block_visual_insert_append() {
+    assert_eq!(t("|abc\ndef\nghi", "<C-v>jjI// <Esc>"), "|// abc\n// def\n// ghi");
+    assert_eq!(t("ab|c\nx\nabc", "<C-v>jjI-<Esc>"), "ab|-c\nx\nab-c");
+    assert_eq!(t("|ab\nabcd\nab", "<C-v>jjlA;<Esc>"), "|ab;\nab;cd\nab;");
+    assert_eq!(t("|abc\na\nabc", "<C-v>jjllA;<Esc>"), "|abc;\na  ;\nabc;");
+    assert_eq!(t("|ab\nabcd\na", "<C-v>jj$A;<Esc>"), "|ab;\nabcd;\na;");
+    // One undo step.
+    assert_eq!(t("|ab\nab", "<C-v>jI--<Esc>u"), "|ab\nab");
+}
+
+#[test]
+fn block_yank_and_paste() {
+    assert_eq!(t("|abc\ndef", "<C-v>jly$p"), "abc|ab\ndefde");
+    assert_eq!(t("|abc\ndef", "<C-v>jylP"), "a|abc\nddef");
+    assert_eq!(t("|ab\ncd", "<C-v>jyjp"), "ab\nc|ad\n c");
+    // Shorter parts are padded when text follows the paste.
+    assert_eq!(t("|ab\nc\nxyz\nxyz", "<C-v>j$yjjP"), "ab\nc\n|abxyz\nc xyz");
+    let mut h = Harness::new("|abc\ndef");
+    h.keys("<C-v>jly");
+    let v = h.regs.get('"').unwrap();
+    assert!(v.blockwise);
+    assert_eq!(v.parts, vec!["ab".to_string(), "de".to_string()]);
+    assert_eq!(h.show(), "|abc\ndef");
+}
+
+#[test]
+fn visual_dot_repeat() {
+    assert_eq!(t("|abcdef", "vld."), "|ef");
+    assert_eq!(t("|a\nb\nc\nd\ne", "Vjd."), "|e");
+    assert_eq!(t("|a\nb\nc", "Vj>."), "        |a\n        b\nc");
+    assert_eq!(t("|abc abc", "vlcX<Esc>w."), "Xc |Xc");
+    assert_eq!(t("|ab ab", "vlUw."), "AB |AB");
+    assert_eq!(t("|AB AB", "vluw."), "ab |ab");
+    assert_eq!(t("|ab ab", "vl~w."), "AB |AB");
+    assert_eq!(t("|ab ab", "vlgUw."), "AB |AB");
+    assert_eq!(t("|abcd", "vlrxll."), "xx|xx");
+    assert_eq!(t("|a\nb\nc\nd", "VjJj."), "a b\nc| d");
+    assert_eq!(tc("|a\nb\nc\nd", "Vjgcjj."), "// a\n// b\n// |c\n// d");
+    assert_eq!(t("|abcd\nabcd\nabcd\nabcd", "<C-v>jldjj."), "cd\ncd\n|cd\ncd");
+    assert_eq!(t("|ab\nab\nab", "<C-v>lcX<Esc>j."), "X\n|X\nab");
+    // Multi-line char-wise: same number of lines, ending at the same column.
+    assert_eq!(t("|abc\nabc\nxyz\nxyz", "vjdj."), "bc\n|yz");
+}
+
+#[test]
+fn grapheme_clusters_move_and_delete_as_one() {
+    // "é" written as e + U+0301 is one character on screen.
+    assert_eq!(t("|e\u{301}ab", "x"), "|ab");
+    assert_eq!(t("|e\u{301}ab", "lx"), "e\u{301}|b");
+    assert_eq!(t("ae\u{301}|b", "hx"), "a|b");
+    assert_eq!(t("|ab e\u{301}", "$x"), "ab| ");
+}
+
+#[test]
+fn inclusive_ranges_cover_whole_clusters() {
+    assert_eq!(t("ab |e\u{301}\nx", "d$"), "ab| \nx");
+    assert_eq!(t("|ae\u{301}b", "lvd"), "a|b");
+    assert_eq!(t("|ae\u{301}b", "fe\u{301}x"), "a|b");
 }

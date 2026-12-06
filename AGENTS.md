@@ -8,8 +8,8 @@ changing structure and `docs/ROADMAP.md` to see what phase a feature belongs to.
 * `ez-core` has no workspace dependencies and knows nothing about terminals, Vim or mice.
 * `ez-input` depends only on `ez-core`. Engines return `Effect`s for anything outside
   the document (commands, windows, scrolling, LSP requests); they never touch the UI.
-* Service crates (`ez-syntax`, `ez-workspace`, `ez-config`, future `ez-lsp`, `ez-git`, …)
-  never depend on `ez-input` or `ez-tui`.
+* Service crates (`ez-syntax`, `ez-workspace`, `ez-config`, `ez-lsp`, `ez-git`, `ez-term`,
+  `ez-tasks`, …) never depend on `ez-input` or `ez-tui`.
 * `ez-tui` is the only crate that uses ratatui or crossterm. Use `ratatui::crossterm`
   (the re-export) rather than adding crossterm directly, to keep versions in lock-step.
 * Every text change goes through `Document::apply` / `apply_with_selection` with a
@@ -35,8 +35,9 @@ cargo fmt                            # rustfmt.toml: max_width = 120
   (it feeds completion and the palette) and handle it in `run_command`.
 * New overlays: state in `ui.rs`, keys in `App::overlay_key`, drawing in `render.rs`,
   and register clickable rectangles in `app.hits` while drawing.
-* Do not add placeholder features: unimplemented roadmap items stay out of the UI,
-  except LSP keys, which report that LSP arrives in Phase 2.
+* Do not add placeholder features: unimplemented roadmap items stay out of the UI.
+* Background work (LSP, git network, search, tasks) never blocks the UI thread: use
+  `EventTx::spawn` / `EventTx::apply` in `crates/ez-tui/src/event.rs` to get results back.
 
 ## Conventions
 

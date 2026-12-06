@@ -109,6 +109,12 @@ pub enum PickAction {
     FillCommand(String),
     OpenWorkspace(PathBuf),
     SwitchBuffer(DocId),
+    /// Jump to an LSP position (converted with the server's encoding).
+    Location(PathBuf, ez_lsp::LspPosition),
+    CodeAction(usize),
+    RunTask(String),
+    NewTerminal(String),
+    Git(crate::git_ui::GitPick),
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +122,12 @@ pub struct PickItem {
     pub label: String,
     pub detail: String,
     pub action: PickAction,
+}
+
+impl PickItem {
+    pub fn new(label: &str, detail: &str, action: PickAction) -> Self {
+        PickItem { label: label.to_string(), detail: detail.to_string(), action }
+    }
 }
 
 pub struct Picker {
@@ -179,6 +191,15 @@ pub enum PromptAction {
     Rename(PathBuf),
     SaveAs,
     OpenWorkspace,
+    TermFind,
+    LspRename,
+    Git(crate::git_ui::GitPrompt),
+    DbPassword(String),
+    DbExport,
+    DebugWatch,
+    DebugEditWatch(usize),
+    DebugSetVariable(i64, String),
+    DebugCondition(PathBuf, usize),
 }
 
 pub struct Prompt {
@@ -194,6 +215,11 @@ pub enum ConfirmAction {
     SaveAllQuit,
     CloseTabSave { pane: PaneId, idx: usize },
     CloseTabDiscard { pane: PaneId, idx: usize },
+    ReplaceAll,
+    Git(crate::git_ui::GitConfirm),
+    Docker(crate::docker_ui::DockerConfirm),
+    Template(crate::template_ui::TemplateConfirm),
+    Db(crate::db_ui::DbConfirm),
     Cancel,
 }
 
@@ -246,6 +272,38 @@ pub enum Overlay {
     Prompt(Prompt),
     Confirm(Confirm),
     Menu(ContextMenu),
+    Info(InfoPopup),
+    Wizard(Box<crate::template_ui::Wizard>),
+}
+
+/// A scrollable read-only popup (hover documentation, status reports).
+pub struct InfoPopup {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub scroll: usize,
+    /// Show near the cursor instead of centred.
+    pub at_cursor: bool,
+}
+
+impl InfoPopup {
+    pub fn new(title: &str, text: &str, at_cursor: bool) -> Self {
+        let mut lines: Vec<String> = Vec::new();
+        for l in text.lines() {
+            let l = l.replace('\t', "    ");
+            // Markdown code fences become thin separators.
+            if l.trim_start().starts_with("```") {
+                if !lines.is_empty() && lines.last().is_some_and(|x| !x.is_empty()) {
+                    lines.push(String::new());
+                }
+                continue;
+            }
+            lines.push(l);
+        }
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        InfoPopup { title: title.to_string(), lines, scroll: 0, at_cursor }
+    }
 }
 
 impl Overlay {
@@ -254,9 +312,22 @@ impl Overlay {
     }
 }
 
-/// Insert-mode word completion popup.
+/// Insert-mode completion popup.
 pub struct Completion {
-    pub items: Vec<String>,
+    pub items: Vec<CompItem>,
     pub selected: usize,
     pub prefix: String,
+    /// Char offset where the completed word starts.
+    pub start: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompItem {
+    pub label: String,
+    /// Kind ("Method", "Class", …) or "word" for buffer words.
+    pub kind: String,
+    pub detail: Option<String>,
+    pub insert: String,
+    /// Index into the LSP completion cache.
+    pub lsp: Option<usize>,
 }

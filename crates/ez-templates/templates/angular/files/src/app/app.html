@@ -1,0 +1,7 @@
+{{!-- Angular interpolation: `{{ title() }}` passes through as is; tight `{{name}}` forms are
+     escaped with a backslash so they are not taken for template variables. --}}
+<main>
+  <h1>Welcome to {{ title() }}!</h1>
+  <p>Built with \{{framework}}.</p>
+  <button type="button" (click)="increment()">Clicked {{ count() }} times</button>
+</main>

@@ -29,10 +29,37 @@ pub enum Effect {
     NextTab,
     PrevTab,
     Lsp(LspRequest),
+    Fold(FoldCmd),
+    /// Jump to the next/previous diagnostic or changed hunk.
+    Jump {
+        target: JumpTarget,
+        forward: bool,
+    },
     Message(String),
     Error(String),
     /// Repeat the last ex command (`@:`).
     RepeatLastCommand,
+    /// A jump is about to move the cursor away from `pos` (a char offset
+    /// in the focused document, taken before the jump): record it on the
+    /// jump list. Emitted by `G gg / ? n N * # % { } H M L` and mark jumps.
+    PushJump(usize),
+    /// `Ctrl-o`: go `count` entries back in the jump list.
+    JumpOlder(usize),
+    /// `Ctrl-i` / `Tab`: go `count` entries forward in the jump list.
+    JumpNewer(usize),
+    /// `m{A-Z}`: set a global (cross-file) mark at `pos` in the focused
+    /// document.
+    SetGlobalMark {
+        mark: char,
+        pos: usize,
+    },
+    /// `'{A-Z}` (`exact == false`: first non-blank of the mark's line) or
+    /// `` `{A-Z} `` (`exact == true`: the exact position). The engine has
+    /// already emitted [`Effect::PushJump`] for the current position.
+    GotoGlobalMark {
+        mark: char,
+        exact: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,9 +89,28 @@ pub enum Scroll {
 pub enum LspRequest {
     Definition,
     References,
+    Implementation,
     Hover,
+    SignatureHelp,
     Rename,
     CodeAction,
+    Format,
+}
+
+/// Folding commands (`zc zo za zR zM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldCmd {
+    Close,
+    Open,
+    Toggle,
+    OpenAll,
+    CloseAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpTarget {
+    Diagnostic,
+    GitHunk,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

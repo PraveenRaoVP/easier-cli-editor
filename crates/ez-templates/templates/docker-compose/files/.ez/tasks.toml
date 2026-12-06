@@ -1,0 +1,16 @@
+[tasks.up]
+command = "docker compose up -d{{#if build_app}} --build{{/if}}"
+group = "run"
+description = "Start the services in the background"
+
+[tasks.down]
+command = "docker compose down"
+group = "other"
+
+[tasks.logs]
+command = "docker compose logs -f"
+group = "other"
+
+[tasks.ps]
+command = "docker compose ps"
+group = "other"

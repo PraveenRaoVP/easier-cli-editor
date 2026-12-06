@@ -1,0 +1,15 @@
+[package]
+name = "ez-term"
+description = "PTY-backed integrated terminal for the ez editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ez-core.workspace = true
+portable-pty.workspace = true
+vt100.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

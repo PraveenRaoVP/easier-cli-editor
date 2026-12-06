@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ez_config::{Config, InteractionMode};
-use ez_core::{DocId, Document, Key, KeyCode, Range, Registers, Selection, movement as mv, text};
+use ez_core::fold::{FoldMap, FoldSource};
+use ez_core::{DocId, Document, Key, KeyCode, Range, Registers, Selection, Transaction, movement as mv, text};
 use ez_input::{
-    EditCtx, EditSettings, Effect, InputEngine, Scroll, SearchState, StandardEngine, ViewInfo, VimEngine, WindowCmd,
+    EditCtx, EditSettings, Effect, FoldCmd, InputEngine, JumpTarget, LspRequest, Scroll, SearchState, StandardEngine,
+    ViewInfo, VimEngine, WindowCmd,
 };
 use ez_syntax::SyntaxEngine;
 use ez_workspace::FileTree;
@@ -21,14 +23,32 @@ use ratatui::style::Style;
 
 use crate::clipboard::SystemClipboard;
 use crate::editor::{Dir, Editor, PaneId};
+use crate::event::{AppEvent, EventTx};
 use crate::input::{convert_key, is_mode_switch};
+use crate::lsp_ui::LspState;
+use crate::panel::{PanelState, PanelTab};
+use crate::search_ui::SearchView;
+use crate::term_ui::TermState;
 use crate::theme::Theme;
 use crate::ui::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Editor,
+    /// The sidebar: file explorer or project search.
     Explorer,
+    Search,
+    /// The bottom panel (problems, output, terminals).
+    Panel,
+    /// The database sidebar.
+    Database,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarView {
+    Explorer,
+    Search,
+    Database,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,18 +73,32 @@ pub enum WelcomeAction {
     Palette,
     NewFile,
     OpenFolder,
+    NewProject,
     Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
-    Tab { pane: PaneId, idx: usize },
-    TabClose { pane: PaneId, idx: usize },
-    Text { pane: PaneId, rect: Rect },
+    Tab {
+        pane: PaneId,
+        idx: usize,
+    },
+    TabClose {
+        pane: PaneId,
+        idx: usize,
+    },
+    Text {
+        pane: PaneId,
+        rect: Rect,
+    },
     ExplorerRow(usize),
     ExplorerArea,
     SidebarBorder,
-    Split { id: u64, dir: Dir, area: Rect },
+    Split {
+        id: u64,
+        dir: Dir,
+        area: Rect,
+    },
     StatusMode,
     PickerItem(usize),
     MenuItem(usize),
@@ -72,6 +106,34 @@ pub enum Hit {
     CompletionItem(usize),
     Welcome(WelcomeAction),
     Overlay,
+    /// Gutter of a text area: clicking toggles the fold on that line.
+    Gutter {
+        pane: PaneId,
+        rect: Rect,
+    },
+    SidebarTab(SidebarView),
+    SearchField(usize),
+    SearchToggle(usize),
+    SearchRow(usize),
+    SearchReplaceAll,
+    PanelBorder,
+    PanelTab(PanelTab),
+    PanelRow(usize),
+    PanelArea,
+    PanelClose,
+    TermTab(usize),
+    TermClose(usize),
+    TermNew,
+    TermSplit,
+    TermArea(usize),
+    StatusDiagnostics,
+    StatusBranch,
+    Git(crate::git_ui::GitHit),
+    Docker(crate::docker_ui::DockerHit),
+    Wizard(crate::template_ui::WizardHit),
+    Db(crate::db_ui::DbHit),
+    Debug(crate::dap_ui::DebugHit),
+    DbArea,
 }
 
 #[derive(Default)]
@@ -100,6 +162,7 @@ impl HitMap {
 enum Drag {
     Text { pane: PaneId, anchor: usize },
     Sidebar,
+    Panel,
     Split { id: u64, dir: Dir, area: Rect },
 }
 
@@ -140,10 +203,31 @@ pub struct App {
     pub last_input: Instant,
     /// Some visible document still shows stale highlighting.
     pub highlight_pending: bool,
+    pub events: EventTx,
+    pub sidebar: SidebarView,
+    pub panel: PanelState,
+    pub terms: TermState,
+    pub search_view: SearchView,
+    pub lsp: LspState,
+    pub task_history: ez_tasks::TaskHistory,
+    pub jumps: crate::jumps::Jumps,
+    pub docker: crate::docker_ui::DockerState,
+    pub http: crate::http_ui::HttpState,
+    pub db: crate::db_ui::DbState,
+    pub debug: crate::dap_ui::DebugState,
+    /// New-project wizard state between its confirmation dialogs.
+    pub pending_plan: Option<ez_templates::Plan>,
+    pub pending_report: Option<ez_templates::Report>,
+    /// Running task terminals: terminal id -> (task history index, name).
+    pub task_runs: HashMap<u64, (usize, String)>,
+    pub git: crate::git_ui::GitState,
+    /// Terminal height on the last render.
+    pub screen_height: u16,
 }
 
 impl App {
-    pub fn new(root: PathBuf, files: Vec<PathBuf>, kitty_keyboard: bool) -> App {
+    pub fn new(root: PathBuf, files: Vec<PathBuf>, kitty_keyboard: bool, events: EventTx) -> App {
+        let git = crate::git_ui::GitState::new(&root);
         let (config, warnings) = ez_config::load(Some(&root));
         let theme = Theme::by_name(&config.ui.theme);
         let syntax_styles = theme.syntax_table();
@@ -153,6 +237,7 @@ impl App {
         registers.set_clipboard(Box::new(cb));
         registers.sync_unnamed = config.editor.clipboard_unnamed;
         ez_workspace::recent::push(&root);
+        let lsp = LspState::new(&root, &events);
         let mut app = App {
             editor: Editor::new(),
             mode: config.ui.interaction_mode,
@@ -167,7 +252,11 @@ impl App {
             config,
             theme,
             syntax_styles,
-            syntax: SyntaxEngine::new(),
+            syntax: {
+                let mut syntax = SyntaxEngine::new();
+                syntax.set_notifier(events.syntax_notifier());
+                syntax
+            },
             vim: VimEngine::new(),
             standard: StandardEngine::new(),
             registers,
@@ -193,9 +282,33 @@ impl App {
             cursor_screen: None,
             last_input: Instant::now(),
             highlight_pending: false,
+            lsp,
+            events,
+            sidebar: SidebarView::Explorer,
+            panel: PanelState::default(),
+            terms: TermState::default(),
+            search_view: SearchView::default(),
+            task_history: ez_tasks::TaskHistory::default(),
+            jumps: Default::default(),
+            docker: Default::default(),
+            http: Default::default(),
+            db: Default::default(),
+            debug: Default::default(),
+            pending_plan: None,
+            pending_report: None,
+            task_runs: HashMap::new(),
+            git,
+            screen_height: 24,
         };
-        for f in files {
-            app.open_path(&f);
+        app.load_default_profile();
+        if files.is_empty() {
+            if app.config.ui.restore_session && app.restore_session() {
+                app.msg("Restored the last session (:session forget to start fresh)");
+            }
+        } else {
+            for f in files {
+                app.open_path(&f);
+            }
         }
         if let Some(w) = warnings.first() {
             app.err(w.clone());
@@ -220,6 +333,12 @@ impl App {
             tab_width: self.config.editor.tab_width.max(1),
             expand_tab: self.config.editor.expand_tab,
             auto_indent: self.config.editor.auto_indent,
+            line_comment: self
+                .editor
+                .doc()
+                .and_then(|d| d.language.as_deref())
+                .and_then(ez_syntax::language_info)
+                .and_then(|l| l.line_comment),
         }
     }
 
@@ -233,12 +352,81 @@ impl App {
         Some(Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r })
     }
 
+    /// Gutter: one sign column (git), line numbers, one fold column, one space.
     pub fn gutter_width(&self, doc: &Document) -> u16 {
         if self.config.editor.line_numbers == ez_config::LineNumbers::Off {
-            return 1;
+            return 3;
         }
         let digits = text::line_count(doc.rope()).to_string().len().max(3) as u16;
-        digits + 2
+        digits + 3
+    }
+
+    /// Soft-wrap width for a pane's text area, or `None` when wrap is off.
+    pub fn wrap_width(&self, pane: PaneId, doc: &Document) -> Option<usize> {
+        if !self.config.editor.wrap {
+            return None;
+        }
+        let r = self.text_rect(pane)?;
+        Some((r.width.saturating_sub(self.gutter_width(doc)) as usize).max(1))
+    }
+
+    /// The buffer row shown at screen row `y` of a pane's text area.
+    fn row_at(&self, pane: PaneId, rect: Rect, y: u16) -> Option<crate::wrap::Row> {
+        let v = self.editor.panes.get(&pane)?.view()?;
+        let doc = self.editor.docs.get(&v.doc)?;
+        let rope = doc.rope();
+        let fm = v.folds.map(rope);
+        let tw = self.config.editor.tab_width.max(1);
+        let layout = crate::wrap::Layout { rope, folds: &fm, tab_width: tw, wrap: self.wrap_width(pane, doc) };
+        let row = y.saturating_sub(rect.y) as usize;
+        let rows = layout.rows_from(v.scroll_line, row + 1);
+        rows.get(row).or(rows.last()).copied()
+    }
+
+    /// Fold map of the focused view (synchronised with its document).
+    pub fn fold_map(&mut self) -> FoldMap {
+        let ed = &mut self.editor;
+        let Some(pane) = ed.panes.get_mut(&ed.focused) else { return FoldMap::default() };
+        let Some(view) = pane.tabs.get_mut(pane.active) else { return FoldMap::default() };
+        let Some(doc) = ed.docs.get(&view.doc) else { return FoldMap::default() };
+        view.folds.sync(doc);
+        view.folds.map(doc.rope())
+    }
+
+    /// Apply a transaction to a document from outside the engines (LSP
+    /// edits, replace-all), mapping the selection of every view on it.
+    pub fn apply_transaction(&mut self, id: DocId, tx: Transaction) {
+        if tx.is_empty() {
+            return;
+        }
+        let focused_shows = self.editor.view().is_some_and(|v| v.doc == id);
+        let before = if focused_shows {
+            self.editor.view().map(|v| v.sel.clone()).unwrap_or_else(|| Selection::point(0))
+        } else {
+            Selection::point(0)
+        };
+        let Some(doc) = self.editor.docs.get_mut(&id) else { return };
+        let after = doc.apply(tx.clone(), &before);
+        let len = doc.len_chars();
+        let focused = self.editor.focused;
+        for (pid, pane) in self.editor.panes.iter_mut() {
+            let active = pane.active;
+            for (i, v) in pane.tabs.iter_mut().enumerate() {
+                if v.doc != id {
+                    continue;
+                }
+                v.sel = if focused_shows && *pid == focused && i == active { after.clone() } else { v.sel.map(&tx) };
+                v.sel.clamp(len);
+            }
+        }
+        self.word_cache.remove(&id);
+    }
+
+    /// Scroll so the cursor is in the middle of the view (after jumps).
+    pub fn reveal_cursor_centered(&mut self) {
+        self.fold_open_at_cursor();
+        self.apply_scroll(Scroll::CursorCenter);
+        self.ensure_visible();
     }
 
     fn view_info(&self) -> ViewInfo {
@@ -372,6 +560,7 @@ impl App {
 
     pub fn open_workspace(&mut self, path: &Path) {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.save_session();
         self.root = path.clone();
         self.tree = FileTree::new(&path);
         self.explorer.selected = 0;
@@ -385,6 +574,13 @@ impl App {
         ez_workspace::recent::push(&path);
         self.recent = ez_workspace::recent::load();
         let _ = std::env::set_current_dir(&path);
+        self.lsp.reset(&path, &self.events.clone());
+        self.search_view = SearchView::default();
+        self.git_open_workspace();
+        self.load_default_profile();
+        self.docker = Default::default();
+        self.http = Default::default();
+        self.db = Default::default();
         match warnings.first() {
             Some(w) => self.err(w.clone()),
             None => self.msg(format!("Workspace: {}", path.display())),
@@ -608,6 +804,41 @@ impl App {
     // Event dispatch
     // ------------------------------------------------------------------
 
+    pub fn handle_app_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::Input(e) => self.handle_event(e),
+            AppEvent::Lsp(e) => self.on_lsp_event(e),
+            AppEvent::Term => {
+                self.events.term_handled();
+                self.on_term_output();
+            }
+            // New highlights are picked up by the redraw that follows.
+            AppEvent::Syntax => self.events.syntax_handled(),
+            AppEvent::Apply(f) => f(self),
+        }
+    }
+
+    /// Work done once per batch of events, before drawing.
+    pub fn after_events(&mut self) {
+        self.lsp_sync();
+        self.git_after_events();
+        self.docker_after_events();
+        if !self.engine().is_inserting() {
+            self.lsp.signature = None;
+        }
+    }
+
+    /// Whether the main loop should wake up soon for deferred work.
+    pub fn wants_wakeup(&self) -> bool {
+        self.highlight_pending || self.lsp.wants_wakeup() || self.git_wants_wakeup() || self.docker_wants_wakeup()
+    }
+
+    pub fn shutdown(&mut self) {
+        self.save_session();
+        self.lsp.shutdown();
+        self.terms.kill_all();
+    }
+
     pub fn handle_event(&mut self, ev: Event) {
         if matches!(ev, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
             self.last_input = Instant::now();
@@ -651,9 +882,36 @@ impl App {
                 p.input.insert_str(&s);
                 return;
             }
+            Overlay::Wizard(_) => {
+                self.wizard_paste(&s);
+                return;
+            }
             _ => {}
         }
-        if self.focus != Focus::Editor {
+        match self.focus {
+            Focus::Panel if self.panel.tab == PanelTab::Terminal => {
+                self.terminal_paste(&s);
+                return;
+            }
+            Focus::Panel if self.panel.tab == PanelTab::Console => {
+                self.console_paste(&s);
+                return;
+            }
+            Focus::Search => {
+                let f = self.search_view.field;
+                if f < crate::search_ui::RESULTS {
+                    self.search_view.fields[f].insert_str(&s);
+                    if f != crate::search_ui::REPLACE {
+                        self.run_project_search();
+                    }
+                }
+                return;
+            }
+            Focus::Editor => {}
+            _ => return,
+        }
+        if self.git_screen_active() {
+            self.git_paste(&s);
             return;
         }
         self.with_engine(|_, ctx| {
@@ -669,6 +927,46 @@ impl App {
         if is_mode_switch(&key) || key == Key::plain(KeyCode::F(2)) {
             let next = self.mode.next();
             self.set_mode(next);
+            return;
+        }
+        if self.overlay.is_none() && key.mods.alt && !key.mods.ctrl {
+            match key.code {
+                KeyCode::Char('f') => return self.open_search(None),
+                KeyCode::Char('j') => return self.toggle_panel(),
+                KeyCode::Char('t') => return self.toggle_terminal_focus(),
+                KeyCode::Char('g') => return self.toggle_git(),
+                KeyCode::Char('m') => return self.show_panel(PanelTab::Problems, true),
+                _ => {}
+            }
+        }
+        // A focused terminal receives everything except the Alt shortcuts above.
+        if self.overlay.is_none()
+            && self.focus == Focus::Panel
+            && self.panel.tab == PanelTab::Terminal
+            && !(key.mods.alt && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('.') | KeyCode::Char(',')))
+        {
+            self.terminal_key(key);
+            return;
+        }
+        if self.overlay.is_none() && self.debug_global_key(key) {
+            return;
+        }
+        if self.overlay.is_none() && self.docker.open && self.focus == Focus::Editor {
+            if key.mods.alt && key.code == KeyCode::Char('e') {
+                self.close_docker();
+                self.toggle_explorer_focus();
+            } else {
+                self.docker_key(key);
+            }
+            return;
+        }
+        if self.overlay.is_none() && self.git_screen_active() && self.focus == Focus::Editor {
+            if key.mods.alt && key.code == KeyCode::Char('e') {
+                self.close_git();
+                self.toggle_explorer_focus();
+            } else {
+                self.git_key(key);
+            }
             return;
         }
         if self.overlay.is_none() {
@@ -699,11 +997,13 @@ impl App {
             self.overlay_key(key);
             return;
         }
-        if self.focus == Focus::Explorer {
-            self.explorer_key(key);
-            return;
+        match self.focus {
+            Focus::Explorer => self.explorer_key(key),
+            Focus::Database => self.db_sidebar_key(key),
+            Focus::Search => self.search_key(key),
+            Focus::Panel => self.panel_key(key),
+            Focus::Editor => self.editor_key(key),
         }
-        self.editor_key(key);
     }
 
     fn request_close_active(&mut self) {
@@ -718,7 +1018,12 @@ impl App {
     }
 
     pub fn toggle_explorer_focus(&mut self) {
-        if !self.explorer.visible {
+        if self.sidebar != SidebarView::Explorer {
+            self.sidebar = SidebarView::Explorer;
+            self.explorer.visible = true;
+            self.blur();
+            self.focus = Focus::Explorer;
+        } else if !self.explorer.visible {
             self.explorer.visible = true;
             self.blur();
             self.focus = Focus::Explorer;
@@ -732,6 +1037,18 @@ impl App {
     }
 
     fn editor_key(&mut self, key: Key) {
+        if key.code == KeyCode::Enter
+            && (key.mods.ctrl || key.mods.alt)
+            && self.editor.doc().is_some_and(crate::http_ui::is_http_doc)
+        {
+            return self.http_send();
+        }
+        if key.code == KeyCode::Enter
+            && (key.mods.ctrl || key.mods.alt)
+            && self.editor.doc().is_some_and(crate::db_ui::is_sql_doc)
+        {
+            return self.sql_command("");
+        }
         if self.editor.view().is_none() {
             // Empty pane: a few keys still make sense.
             match key.code {
@@ -781,22 +1098,188 @@ impl App {
             return;
         }
 
+        let before_line = self.cursor_line();
         let fx = self.with_engine(|e, ctx| e.handle_key(key, ctx)).unwrap_or_default();
+        self.after_cursor_move(before_line, key);
         self.ensure_visible();
         self.process_effects(fx);
         let printable = key.printable().is_some() || key.code == KeyCode::Backspace;
         self.update_completion(printable, false);
+        if self.engine().is_inserting() {
+            match key.printable() {
+                Some('(') | Some(',') => self.lsp_request_quiet(LspRequest::SignatureHelp),
+                Some(')') => self.lsp.signature = None,
+                _ => {}
+            }
+        }
+    }
+
+    /// Ask for signature help without complaining when no server is there.
+    fn lsp_request_quiet(&mut self, req: LspRequest) {
+        let supported = self
+            .editor
+            .doc()
+            .and_then(|d| d.language.clone())
+            .is_some_and(|l| self.lsp.manager.as_ref().is_some_and(|m| m.supports(&l)) && self.lsp.any_running());
+        if supported {
+            let msg = self.message.take();
+            self.lsp_request(req);
+            self.message = msg;
+        }
+    }
+
+    pub fn cursor_line(&self) -> Option<usize> {
+        let v = self.editor.view()?;
+        let d = self.editor.docs.get(&v.doc)?;
+        Some(d.rope().char_to_line(v.sel.primary().head.min(d.len_chars())))
+    }
+
+    /// Keep the cursor out of closed folds: vertical steps skip over them
+    /// (a closed fold counts as one line), other jumps open them.
+    fn after_cursor_move(&mut self, before: Option<usize>, key: Key) {
+        let Some(line) = self.cursor_line() else { return };
+        let fm = self.fold_map();
+        if fm.is_empty() || !fm.is_hidden(line) {
+            return;
+        }
+        let vertical = matches!(key.code, KeyCode::Char('j') | KeyCode::Char('k') | KeyCode::Up | KeyCode::Down)
+            || key == Key::ctrl('n')
+            || key == Key::ctrl('p');
+        if !vertical {
+            self.fold_open_at_cursor();
+            return;
+        }
+        let header = fm.display_line(line);
+        let count = self.editor.doc().map(|d| text::line_count(d.rope())).unwrap_or(1);
+        let target = match before {
+            Some(b) if b == header && line > b => fm.next_visible(header, count).unwrap_or(header),
+            _ => header,
+        };
+        let tw = self.config.editor.tab_width.max(1);
+        let Some(doc) = self.editor.doc() else { return };
+        let rope = doc.rope().clone();
+        let Some(v) = self.editor.view_mut() else { return };
+        let col = v.sticky_col.unwrap_or_else(|| text::visual_col(&rope, v.sel.primary().head, tw));
+        let p = text::pos_at_visual_col(&rope, target, col, tw);
+        v.sel = Selection::point(p);
+    }
+
+    pub fn fold_open_at_cursor(&mut self) {
+        let Some(line) = self.cursor_line() else { return };
+        self.fold_map();
+        let ed = &mut self.editor;
+        let Some(pane) = ed.panes.get_mut(&ed.focused) else { return };
+        let Some(view) = pane.tabs.get_mut(pane.active) else { return };
+        if let Some(doc) = ed.docs.get(&view.doc) {
+            view.folds.open(doc.rope(), line);
+        }
+    }
+
+    /// Fold ranges for a document from its language server or syntax tree,
+    /// when they are current; `None` means fold by indentation.
+    fn fold_ranges_for(&self, doc: DocId) -> Option<Vec<(usize, usize)>> {
+        let doc = self.editor.docs.get(&doc)?;
+        if let Some(r) = self.lsp.fold_ranges(doc).filter(|r| !r.is_empty()) {
+            return Some(r.to_vec());
+        }
+        self.syntax.fold_ranges(doc.id.0, doc.version()).filter(|r| !r.is_empty())
+    }
+
+    pub fn fold_cmd(&mut self, cmd: FoldCmd) {
+        let Some(line) = self.cursor_line() else { return };
+        let tw = self.config.editor.tab_width.max(1);
+        self.fold_map();
+        let ranges = self.editor.view().and_then(|v| self.fold_ranges_for(v.doc));
+        let src = ranges.as_deref().map_or(FoldSource::Indent(tw), FoldSource::Ranges);
+        let ed = &mut self.editor;
+        let Some(pane) = ed.panes.get_mut(&ed.focused) else { return };
+        let Some(view) = pane.tabs.get_mut(pane.active) else { return };
+        let Some(doc) = ed.docs.get(&view.doc) else { return };
+        let rope = doc.rope();
+        let ok = match cmd {
+            FoldCmd::Close => view.folds.close(rope, line, &src),
+            FoldCmd::Open => view.folds.open(rope, line),
+            FoldCmd::Toggle => view.folds.toggle(rope, line, &src),
+            FoldCmd::OpenAll => {
+                view.folds.open_all();
+                true
+            }
+            FoldCmd::CloseAll => {
+                view.folds.close_all(rope, &src);
+                true
+            }
+        };
+        // The cursor moves to the header of the fold that hides it.
+        let fm = view.folds.map(rope);
+        if fm.is_hidden(line) {
+            let header = fm.display_line(line);
+            view.sel = Selection::point(text::first_non_blank(rope, header));
+        }
+        if !ok && matches!(cmd, FoldCmd::Close | FoldCmd::Toggle) {
+            self.err("E490: No fold found");
+        }
+        self.ensure_visible();
+    }
+
+    /// Toggle the fold on a line clicked in the gutter. False if none.
+    fn toggle_fold_at(&mut self, pane: PaneId, line: usize) -> bool {
+        let tw = self.config.editor.tab_width.max(1);
+        let doc_id = self.editor.panes.get(&pane).and_then(|p| p.tabs.get(p.active)).map(|v| v.doc);
+        let ranges = doc_id.and_then(|d| self.fold_ranges_for(d));
+        let src = ranges.as_deref().map_or(FoldSource::Indent(tw), FoldSource::Ranges);
+        let ed = &mut self.editor;
+        let Some(view) = ed.panes.get_mut(&pane).and_then(|p| p.view_mut()) else { return false };
+        let Some(doc) = ed.docs.get(&view.doc) else { return false };
+        view.folds.sync(doc);
+        let rope = doc.rope();
+        let fm = view.folds.map(rope);
+        if fm.closed_at(line).is_some() {
+            return view.folds.open(rope, line);
+        }
+        // Only lines that start a block fold from the gutter.
+        match src.fold_starting_at(rope, line) {
+            Some(_) => view.folds.close(rope, line, &src),
+            None => false,
+        }
     }
 
     fn accept_completion(&mut self) {
         let Some(comp) = self.completion.take() else { return };
-        let Some(word) = comp.items.get(comp.selected).cloned() else { return };
-        let n = comp.prefix.chars().count();
-        let mut keys = vec![Key::plain(KeyCode::Backspace); n];
-        keys.extend(word.chars().map(Key::char));
-        for k in keys {
-            let fx = self.with_engine(|e, ctx| e.handle_key(k, ctx)).unwrap_or_default();
-            self.process_effects(fx);
+        let Some(item) = comp.items.get(comp.selected).cloned() else { return };
+        let lsp_item = item.lsp.and_then(|i| self.lsp.completion.as_ref().and_then(|c| c.items.get(i).cloned()));
+        let head = self.editor.view().map(|v| v.sel.primary().head).unwrap_or(comp.start);
+        // The server may ask to replace more than the typed word.
+        let start = match (&lsp_item, self.editor.doc()) {
+            (Some(it), Some(doc)) if it.edit_range.is_some() => {
+                let enc = doc
+                    .path()
+                    .and_then(|p| self.lsp.manager.as_ref().map(|m| m.encoding_for(p)))
+                    .unwrap_or(ez_lsp::PositionEncoding::Utf16);
+                ez_lsp::lsp_to_char(doc.rope(), it.edit_range.unwrap().start, enc).min(head)
+            }
+            _ => comp.start,
+        };
+        if start == comp.start && !item.insert.contains('\n') {
+            // Type it through the engine so dot-repeat records it.
+            let n = head.saturating_sub(start);
+            let mut keys = vec![Key::plain(KeyCode::Backspace); n];
+            keys.extend(item.insert.chars().map(Key::char));
+            for k in keys {
+                let fx = self.with_engine(|e, ctx| e.handle_key(k, ctx)).unwrap_or_default();
+                self.process_effects(fx);
+            }
+        } else {
+            let text = item.insert.clone();
+            self.with_engine(|_, ctx| {
+                let end = start + text.chars().count();
+                ctx.apply_with_cursors(vec![(ez_core::Change::replace(start, head, text), end)]);
+            });
+        }
+        if let Some(it) = lsp_item
+            && !it.additional_edits.is_empty()
+            && let Some(id) = self.editor.view().map(|v| v.doc)
+        {
+            self.apply_text_edits(id, &it.additional_edits);
         }
         self.ensure_visible();
     }
@@ -859,28 +1342,93 @@ impl App {
             return;
         }
         let prefix: String = rope.slice(s..head).to_string();
+        // Member access (`.`, `->`, `::`) asks the language server even with no prefix.
+        let before = if s > 0 { Some(rope.char(s - 1)) } else { None };
+        let trigger = matches!(before, Some('.') | Some('>') | Some(':'));
+        let doc_id = doc.id;
         let min = if force { 1 } else { self.config.editor.autocomplete_min_chars.max(1) };
-        if prefix.chars().count() < min {
+        if prefix.is_empty() && !trigger && !force {
             self.completion = None;
             return;
         }
-        let ids: Vec<DocId> = self.editor.docs.keys().copied().collect();
-        let mut all = HashSet::new();
-        for id in ids {
-            for w in self.words_of(id) {
-                all.insert(w);
-            }
+        let have_lsp = self.lsp_complete(s, &prefix);
+        // `have_lsp` means results for this word start are already cached.
+        if prefix.chars().count() < min && !force && !(trigger && have_lsp) {
+            self.completion = None;
+            return;
         }
         let lower = prefix.to_lowercase();
-        let mut items: Vec<String> =
-            all.into_iter().filter(|w| *w != prefix && w.to_lowercase().starts_with(&lower)).collect();
-        items.sort_by(|a, b| {
-            let ca = !a.starts_with(&prefix);
-            let cb = !b.starts_with(&prefix);
-            ca.cmp(&cb).then(a.len().cmp(&b.len())).then(a.cmp(b))
-        });
-        items.truncate(12);
-        self.completion = if items.is_empty() { None } else { Some(Completion { items, selected: 0, prefix }) };
+        let mut items: Vec<CompItem> = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(cache) = self.lsp.completion.as_ref().filter(|c| c.doc == doc_id && c.start == s) {
+            let mut scored: Vec<(u8, &str, usize)> = cache
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, it)| {
+                    let key = it.filter_text.as_deref().unwrap_or(&it.label);
+                    let kl = key.to_lowercase();
+                    let rank = if lower.is_empty() || key.starts_with(&prefix) {
+                        0
+                    } else if kl.starts_with(&lower) {
+                        1
+                    } else if is_subsequence(&lower, &kl) {
+                        2
+                    } else {
+                        return None;
+                    };
+                    Some((rank, it.sort_text.as_deref().unwrap_or(&it.label), i))
+                })
+                .collect();
+            scored.sort();
+            for (_, _, i) in scored.into_iter().take(50) {
+                let it = &cache.items[i];
+                seen.insert(it.insert_text.clone());
+                items.push(CompItem {
+                    label: it.label.trim().to_string(),
+                    kind: it.kind.clone().unwrap_or_default(),
+                    detail: it.detail.clone(),
+                    insert: it.insert_text.clone(),
+                    lsp: Some(i),
+                });
+            }
+        }
+        if !prefix.is_empty() {
+            let ids: Vec<DocId> = self.editor.docs.keys().copied().collect();
+            let mut all = HashSet::new();
+            for id in ids {
+                for w in self.words_of(id) {
+                    all.insert(w);
+                }
+            }
+            let mut words: Vec<String> = all
+                .into_iter()
+                .filter(|w| *w != prefix && w.to_lowercase().starts_with(&lower) && !seen.contains(w))
+                .collect();
+            words.sort_by(|a, b| {
+                let ca = !a.starts_with(&prefix);
+                let cb = !b.starts_with(&prefix);
+                ca.cmp(&cb).then(a.len().cmp(&b.len())).then(a.cmp(b))
+            });
+            let room = 12usize.saturating_sub(items.len().min(12)).max(if items.is_empty() { 12 } else { 4 });
+            items.extend(words.into_iter().take(room).map(|w| CompItem {
+                label: w.clone(),
+                kind: "word".into(),
+                detail: None,
+                insert: w,
+                lsp: None,
+            }));
+        }
+        // Nothing to add when the only candidate is what is already typed.
+        if items.len() == 1 && items[0].insert == prefix {
+            items.clear();
+        }
+        let selected = self.completion.as_ref().filter(|c| c.start == s).map(|c| c.selected).unwrap_or(0);
+        self.completion = if items.is_empty() {
+            None
+        } else {
+            Some(Completion { selected: selected.min(items.len() - 1), items, prefix, start: s })
+        };
     }
 
     pub fn process_effects(&mut self, fx: Vec<Effect>) {
@@ -893,7 +1441,10 @@ impl App {
                 Effect::Scroll(s) => self.apply_scroll(s),
                 Effect::NextTab => self.cycle_tab(1),
                 Effect::PrevTab => self.cycle_tab(-1),
-                Effect::Lsp(r) => self.msg(format!("{r:?}: language servers arrive in Phase 2 (see docs/ROADMAP.md)")),
+                Effect::Lsp(r) => self.lsp_request(r),
+                Effect::Fold(f) => self.fold_cmd(f),
+                Effect::Jump { target: JumpTarget::Diagnostic, forward } => self.jump_diagnostic(forward),
+                Effect::Jump { target: JumpTarget::GitHunk, forward } => self.jump_hunk(forward),
                 Effect::Message(m) => self.msg(m),
                 Effect::Error(m) => self.err(m),
                 Effect::RepeatLastCommand => {
@@ -901,6 +1452,11 @@ impl App {
                         self.run_command(&c);
                     }
                 }
+                Effect::PushJump(pos) => self.push_jump(pos),
+                Effect::JumpOlder(n) => self.jump_list(true, n),
+                Effect::JumpNewer(n) => self.jump_list(false, n),
+                Effect::SetGlobalMark { mark, pos } => self.set_global_mark(mark, pos),
+                Effect::GotoGlobalMark { mark, exact } => self.goto_global_mark(mark, exact),
             }
         }
     }
@@ -976,20 +1532,34 @@ impl App {
         let rope = self.editor.docs[&doc_id].rope().clone();
         let last = text::line_count(&rope).saturating_sub(1);
         let so = self.config.editor.scrolloff.min(h.saturating_sub(1) / 2);
+        let wrap = self.wrap_width(self.editor.focused, &self.editor.docs[&doc_id]);
+        let tw = self.config.editor.tab_width.max(1);
+        let fm = self.fold_map();
+        let layout = crate::wrap::Layout { rope: &rope, folds: &fm, tab_width: tw, wrap };
+        let count = last + 1;
         let Some(view) = self.editor.view_mut() else { return };
-        let line = rope.char_to_line(view.sel.primary().head.min(rope.len_chars()));
+        let head = view.sel.primary().head.min(rope.len_chars());
+        let line = fm.display_line(rope.char_to_line(head));
+        let seg = if line == rope.char_to_line(head) { layout.row_of(line, head) } else { 0 };
         match s {
-            Scroll::CursorCenter => view.scroll_line = line.saturating_sub(h / 2),
-            Scroll::CursorTop => view.scroll_line = line.saturating_sub(so),
-            Scroll::CursorBottom => view.scroll_line = (line + so + 1).saturating_sub(h),
-            Scroll::LinesDown(n) => view.scroll_line = (view.scroll_line + n).min(last),
-            Scroll::LinesUp(n) => view.scroll_line = view.scroll_line.saturating_sub(n),
+            Scroll::CursorCenter => view.scroll_line = layout.top_for(line, seg, h / 2),
+            Scroll::CursorTop => view.scroll_line = layout.top_for(line, seg, so),
+            Scroll::CursorBottom => view.scroll_line = layout.top_for(line, seg, h.saturating_sub(so + 1)),
+            Scroll::LinesDown(n) => view.scroll_line = fm.advance(view.scroll_line, n, count),
+            Scroll::LinesUp(n) => view.scroll_line = fm.retreat(view.scroll_line, n),
         }
         if matches!(s, Scroll::LinesDown(_) | Scroll::LinesUp(_)) {
             // Keep the cursor inside the viewport, like Vim's Ctrl-e/Ctrl-y.
-            let top = view.scroll_line + so;
-            let bottom = (view.scroll_line + h).saturating_sub(so + 1);
-            let target = line.clamp(top.min(last), bottom.max(top).min(last));
+            let top = layout.line_at_row(view.scroll_line, so);
+            let mut bottom = layout.line_at_row(view.scroll_line, h.saturating_sub(so + 1)).max(top);
+            // With wrap, the bottom line must fit entirely.
+            if wrap.is_some()
+                && bottom > top
+                && layout.rows_between(view.scroll_line, bottom, layout.row_count(bottom), h) + so > h
+            {
+                bottom = fm.prev_visible(bottom).unwrap_or(top).max(top);
+            }
+            let target = line.clamp(top.min(last), bottom.min(last));
             if target != line {
                 let p = text::first_non_blank(&rope, target);
                 view.sel = Selection::point(p);
@@ -1007,13 +1577,22 @@ impl App {
         let h = (rect.height as usize).max(1);
         let w = (rect.width as usize).saturating_sub(gutter).max(1);
         let so = self.config.editor.scrolloff.min(h.saturating_sub(1) / 2);
+        let wrap = self.wrap_width(self.editor.focused, doc);
+        let fm = self.fold_map();
+        let layout = crate::wrap::Layout { rope: &rope, folds: &fm, tab_width: tw, wrap };
         let Some(view) = self.editor.view_mut() else { return };
         let head = view.sel.primary().head.min(rope.len_chars());
-        let line = rope.char_to_line(head);
-        if line < view.scroll_line + so {
-            view.scroll_line = line.saturating_sub(so);
-        } else if line + so >= view.scroll_line + h {
-            view.scroll_line = (line + so + 1).saturating_sub(h);
+        let line = fm.display_line(rope.char_to_line(head));
+        let seg = if line == rope.char_to_line(head) { layout.row_of(line, head) } else { 0 };
+        view.scroll_line = fm.display_line(view.scroll_line.min(text::line_count(&rope).saturating_sub(1)));
+        if line < view.scroll_line || layout.rows_between(view.scroll_line, line, seg, h) < so {
+            view.scroll_line = layout.top_for(line, seg, so);
+        } else if layout.rows_between(view.scroll_line, line, seg, h) + so >= h {
+            view.scroll_line = layout.top_for(line, seg, h.saturating_sub(so + 1));
+        }
+        if wrap.is_some() {
+            view.scroll_col = 0;
+            return;
         }
         let col = text::visual_col(&rope, head, tw);
         if col < view.scroll_col {
@@ -1032,6 +1611,7 @@ impl App {
         match overlay {
             Overlay::None => {}
             Overlay::CommandLine(c) => self.cmdline_key(c, key),
+            Overlay::Wizard(w) => self.wizard_key(w, key),
             Overlay::Picker(mut p) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
@@ -1120,6 +1700,31 @@ impl App {
                         }
                     }
                     _ => self.overlay = Overlay::Confirm(c),
+                }
+            }
+            Overlay::Info(mut info) => {
+                let page = 10;
+                let max = info.lines.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        info.scroll = (info.scroll + 1).min(max);
+                        self.overlay = Overlay::Info(info);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        info.scroll = info.scroll.saturating_sub(1);
+                        self.overlay = Overlay::Info(info);
+                    }
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        info.scroll = (info.scroll + page).min(max);
+                        self.overlay = Overlay::Info(info);
+                    }
+                    KeyCode::PageUp => {
+                        info.scroll = info.scroll.saturating_sub(page);
+                        self.overlay = Overlay::Info(info);
+                    }
+                    // Any other key closes the popup and does its normal job.
+                    _ => self.handle_key(key),
                 }
             }
             Overlay::Menu(mut m) => match key.code {
@@ -1314,15 +1919,66 @@ impl App {
                 self.editor.show_doc(id);
                 self.focus = Focus::Editor;
             }
+            PickAction::Location(path, pos) => {
+                if alt {
+                    self.blur();
+                    self.editor.split(Dir::Vertical);
+                }
+                self.goto_lsp_location(&path, pos);
+            }
+            PickAction::CodeAction(i) => self.run_code_action(i),
+            PickAction::RunTask(name) => self.run_task(&name),
+            PickAction::NewTerminal(shell) => {
+                self.new_terminal(Some(shell), None, None);
+                self.show_panel(PanelTab::Terminal, true);
+            }
+            PickAction::Git(g) => self.git_pick(g),
         }
+    }
+
+    /// Open `path` with the cursor at a 0-based line and char column.
+    pub fn goto_line_col(&mut self, path: &Path, line: usize, col: usize) {
+        self.push_jump_here();
+        self.open_path(path);
+        let Some(doc) = self.editor.doc() else { return };
+        if doc.path() != Some(path) {
+            return;
+        }
+        let rope = doc.rope();
+        let line = line.min(text::line_count(rope).saturating_sub(1));
+        let p = (rope.line_to_char(line) + col).min(text::line_end(rope, line));
+        if let Some(v) = self.editor.view_mut() {
+            v.sel = Selection::point(p);
+        }
+        self.reveal_cursor_centered();
     }
 
     fn submit_prompt(&mut self, p: Prompt) {
         let input = p.input.text.trim().to_string();
+        match p.action {
+            PromptAction::DebugCondition(path, line) => return self.debug_set_condition(path, line, &input),
+            PromptAction::DebugEditWatch(i) => {
+                if i < self.debug.watches.len() {
+                    if input.is_empty() {
+                        self.debug.watches.remove(i);
+                    } else {
+                        self.debug.watches[i] = input;
+                        self.debug_add_watch("");
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
         if input.is_empty() {
             return;
         }
         match p.action {
+            PromptAction::DbPassword(name) => self.db_password(name, p.input.text),
+            PromptAction::DbExport => self.db_export(&input),
+            PromptAction::DebugWatch => self.debug_add_watch(&input),
+            PromptAction::DebugSetVariable(reference, name) => self.debug_set_variable(reference, &name, &input),
+            PromptAction::DebugCondition(..) | PromptAction::DebugEditWatch(_) => {}
             PromptAction::NewFile(dir) => {
                 let path = ez_workspace::resolve(&dir, &input);
                 let res = if input.ends_with('/') {
@@ -1388,6 +2044,9 @@ impl App {
                     self.err(format!("Not a directory: {}", p.display()));
                 }
             }
+            PromptAction::TermFind => self.term_find(&input),
+            PromptAction::LspRename => self.lsp_rename(&input),
+            PromptAction::Git(g) => self.git_prompt_submit(g, p.input.text.clone()),
         }
     }
 
@@ -1444,6 +2103,11 @@ impl App {
                 }
             }
             ConfirmAction::CloseTabDiscard { pane, idx } => self.request_close_tab(pane, idx, true),
+            ConfirmAction::ReplaceAll => self.replace_all_results(),
+            ConfirmAction::Git(g) => self.git_confirm(g),
+            ConfirmAction::Docker(d) => self.docker_confirm(d),
+            ConfirmAction::Template(c) => self.template_confirm(c),
+            ConfirmAction::Db(c) => self.db_confirm(c),
         }
     }
 
@@ -1651,12 +2315,20 @@ impl App {
         let doc = self.editor.docs.get(&v.doc)?;
         let rope = doc.rope();
         let gutter = self.gutter_width(doc);
-        let last = text::line_count(rope) - 1;
-        let row = y.saturating_sub(rect.y) as usize;
-        let line = (v.scroll_line + row).min(last);
+        let rw = self.row_at(pane, rect, y)?;
         let tx = rect.x + gutter;
+        let tw = self.config.editor.tab_width.max(1);
+        if self.config.editor.wrap {
+            let pos = text::pos_at_visual_col(rope, rw.line, rw.col + x.saturating_sub(tx) as usize, tw);
+            // Past the end of a wrapped row: its last char, not the next row.
+            return Some(if rw.last {
+                pos.clamp(rw.start, rw.end)
+            } else {
+                pos.clamp(rw.start, rw.end.saturating_sub(1))
+            });
+        }
         let col = v.scroll_col + x.saturating_sub(tx) as usize;
-        Some(text::pos_at_visual_col(rope, line, col, self.config.editor.tab_width.max(1)))
+        Some(text::pos_at_visual_col(rope, rw.line, col, tw))
     }
 
     fn handle_mouse(&mut self, m: MouseEvent) {
@@ -1829,8 +2501,91 @@ impl App {
                         action: PromptAction::OpenWorkspace,
                     })
                 }
+                WelcomeAction::NewProject => self.new_project(""),
                 WelcomeAction::Help => self.run_command("help"),
             },
+            Hit::Gutter { pane, rect } => {
+                let line = self.row_at(pane, rect, y).filter(|rw| rw.first).map(|rw| rw.line);
+                self.focus_pane(pane);
+                // The leftmost column (the sign column) toggles a breakpoint.
+                if x == rect.x
+                    && let Some(l) = line
+                    && let Some(path) =
+                        self.editor.doc().and_then(|d| d.path()).filter(|p| p.is_absolute()).map(Path::to_path_buf)
+                {
+                    self.debug_toggle_at(&path, l, None, None);
+                    return;
+                }
+                if line.is_some_and(|l| self.toggle_fold_at(pane, l)) {
+                    self.ensure_visible();
+                } else {
+                    self.mouse_down(Some(Hit::Text { pane, rect }), x, y, ctrl);
+                }
+            }
+            Hit::SidebarTab(v) => match v {
+                SidebarView::Explorer => {
+                    self.sidebar = SidebarView::Explorer;
+                    self.blur();
+                    self.focus = Focus::Explorer;
+                }
+                SidebarView::Search => self.open_search(None),
+                SidebarView::Database => self.open_db(""),
+            },
+            Hit::SearchField(i) => {
+                self.blur();
+                self.focus = Focus::Search;
+                self.search_view.field = i;
+            }
+            Hit::SearchToggle(i) => self.search_toggle(i),
+            Hit::SearchReplaceAll => self.confirm_replace_all(),
+            Hit::SearchRow(i) => {
+                self.blur();
+                self.focus = Focus::Search;
+                self.search_view.field = crate::search_ui::RESULTS;
+                self.activate_search_row(i, true);
+            }
+            Hit::PanelBorder => self.drag = Some(Drag::Panel),
+            Hit::PanelTab(t) => self.show_panel(t, true),
+            Hit::PanelClose => self.hide_panel(),
+            Hit::PanelRow(i) => {
+                self.blur();
+                self.focus = Focus::Panel;
+                if self.panel.tab == PanelTab::Problems {
+                    if self.panel.problems_sel == i || self.click_count(x, y) > 1 {
+                        self.open_problem(i);
+                    } else {
+                        self.panel.problems_sel = i;
+                    }
+                }
+            }
+            Hit::PanelArea => {
+                self.blur();
+                self.focus = Focus::Panel;
+            }
+            Hit::TermTab(i) | Hit::TermArea(i) => self.focus_terminal(i),
+            Hit::TermClose(i) => self.close_terminal(i),
+            Hit::TermNew => {
+                self.new_terminal(None, None, None);
+                self.show_panel(PanelTab::Terminal, true);
+            }
+            Hit::TermSplit => self.split_terminal(),
+            Hit::StatusDiagnostics => self.show_panel(PanelTab::Problems, true),
+            Hit::StatusBranch => self.git_branch_picker(),
+            Hit::Git(g) => self.git_click(g, x, y),
+            Hit::Docker(d) => self.docker_click(d, false),
+            Hit::Wizard(w) => self.wizard_click(w),
+            Hit::Db(d) => {
+                let double = self.click_count(x, y) >= 2;
+                self.db_click(d, double)
+            }
+            Hit::Debug(d) => {
+                let double = self.click_count(x, y) >= 2;
+                self.debug_click(d, double)
+            }
+            Hit::DbArea => {
+                self.blur();
+                self.focus = Focus::Database;
+            }
             Hit::PickerItem(_) | Hit::MenuItem(_) | Hit::ConfirmButton(_) | Hit::Overlay => {}
         }
     }
@@ -1867,6 +2622,11 @@ impl App {
             Some(Drag::Sidebar) => {
                 self.explorer.width = x.clamp(12, 80);
             }
+            Some(Drag::Panel) => {
+                // The panel's top edge follows the mouse.
+                let bottom = self.screen_height.saturating_sub(2);
+                self.panel.height = bottom.saturating_sub(y).clamp(4, bottom.saturating_sub(6).max(4));
+            }
             Some(Drag::Split { id, dir, area }) => {
                 let r = match dir {
                     Dir::Vertical => (x.saturating_sub(area.x)) as f32 / area.width.max(1) as f32,
@@ -1898,13 +2658,33 @@ impl App {
                     .and_then(|v| self.editor.docs.get(&v.doc))
                     .map(|d| text::line_count(d.rope()))
                     .unwrap_or(1);
-                if let Some(v) = self.editor.panes.get_mut(&pane).and_then(|p| p.view_mut()) {
-                    v.scroll_line = if down {
-                        (v.scroll_line + n).min(last.saturating_sub(1))
-                    } else {
-                        v.scroll_line.saturating_sub(n)
-                    };
+                let ed = &mut self.editor;
+                if let Some(v) = ed.panes.get_mut(&pane).and_then(|p| p.view_mut())
+                    && let Some(doc) = ed.docs.get(&v.doc)
+                {
+                    v.folds.sync(doc);
+                    let fm = v.folds.map(doc.rope());
+                    v.scroll_line =
+                        if down { fm.advance(v.scroll_line, n, last) } else { fm.retreat(v.scroll_line, n) };
                 }
+            }
+            Some(Hit::SearchRow(_)) => {
+                let max = self.search_view.rows().len().saturating_sub(self.search_view.height);
+                let sv = &mut self.search_view;
+                sv.scroll = if down { (sv.scroll + n).min(max) } else { sv.scroll.saturating_sub(n) };
+                // Keep the selection inside the view so rendering does not scroll back.
+                sv.sel = sv.sel.clamp(sv.scroll, sv.scroll + sv.height.saturating_sub(1));
+            }
+            Some(Hit::Git(g)) => self.git_scroll(g, down),
+            Some(Hit::Docker(_)) => self.docker_scroll(down),
+            Some(Hit::Db(crate::db_ui::DbHit::Row(_))) | Some(Hit::DbArea) => self.db_scroll(down, true),
+            Some(Hit::Db(_)) => self.db_scroll(down, false),
+            Some(Hit::Debug(_)) => self.debug_scroll(down),
+            Some(Hit::PanelRow(_)) | Some(Hit::PanelArea) | Some(Hit::TermArea(_)) => {
+                if let Some(Hit::TermArea(i)) = hit {
+                    self.terms.active = i;
+                }
+                self.panel_scroll(down);
             }
             Some(Hit::ExplorerRow(_)) | Some(Hit::ExplorerArea) => {
                 let max = self.tree.rows().len().saturating_sub(self.explorer.height);
@@ -1940,6 +2720,11 @@ impl App {
                     ("Redo".into(), "Ctrl-Y / C-r".into(), MenuAction::Redo),
                     ("Go to definition".into(), "gd".into(), MenuAction::Lsp(ez_input::LspRequest::Definition)),
                     ("Find references".into(), "gr".into(), MenuAction::Lsp(ez_input::LspRequest::References)),
+                    ("Show hover".into(), "K".into(), MenuAction::Lsp(ez_input::LspRequest::Hover)),
+                    ("Rename symbol".into(), "gR".into(), MenuAction::Lsp(ez_input::LspRequest::Rename)),
+                    ("Code actions".into(), "ga".into(), MenuAction::Lsp(ez_input::LspRequest::CodeAction)),
+                    ("Format document".into(), ":format".into(), MenuAction::Lsp(ez_input::LspRequest::Format)),
+                    ("Toggle fold".into(), "za".into(), MenuAction::Ex("fold".into())),
                     ("Split right".into(), "C-w v".into(), MenuAction::Ex("vsplit".into())),
                     ("Split down".into(), "C-w s".into(), MenuAction::Ex("split".into())),
                     ("Save".into(), "Ctrl-S / :w".into(), MenuAction::Ex("w".into())),
@@ -1981,4 +2766,10 @@ impl App {
         };
         self.overlay = Overlay::Menu(ContextMenu { x, y, items, selected: 0 });
     }
+}
+
+/// Whether the chars of `needle` appear in order in `hay`.
+fn is_subsequence(needle: &str, hay: &str) -> bool {
+    let mut it = hay.chars();
+    needle.chars().all(|c| it.any(|h| h == c))
 }

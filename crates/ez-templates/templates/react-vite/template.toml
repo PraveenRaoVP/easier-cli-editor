@@ -1,0 +1,42 @@
+name = "React + Vite"
+description = "A React single-page app bundled with Vite, in TypeScript or JavaScript"
+language = "TypeScript"
+category = "frontend"
+tags = ["react", "vite", "typescript", "javascript", "spa", "npm"]
+
+[[variable]]
+name = "project_name"
+prompt = "Project name"
+default = "react-app"
+validate = "[a-z][a-z0-9._-]*"
+help = "an npm package name: lowercase letters, digits, '-', '.' and '_'"
+
+[[variable]]
+name = "typescript"
+prompt = "Use TypeScript?"
+kind = "bool"
+default = true
+
+[[when]]
+path_glob = "**/*.ts"
+condition = "typescript"
+
+[[when]]
+path_glob = "**/*.tsx"
+condition = "typescript"
+
+[[when]]
+path_glob = "tsconfig.json"
+condition = "typescript"
+
+[[when]]
+path_glob = "**/*.js"
+condition = "!typescript"
+
+[[when]]
+path_glob = "**/*.jsx"
+condition = "!typescript"
+
+[[post_create]]
+description = "Install npm dependencies"
+command = "npm install"

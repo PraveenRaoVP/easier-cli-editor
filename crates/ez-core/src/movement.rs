@@ -10,10 +10,18 @@ fn class_fn(big: bool) -> fn(char) -> CharClass {
     if big { big_class } else { char_class }
 }
 
+/// Move left by `n` grapheme clusters within the line.
 pub fn left(rope: &Rope, pos: usize, n: usize) -> usize {
     let line = rope.char_to_line(pos.min(rope.len_chars()));
     let start = text::line_start(rope, line);
-    pos.saturating_sub(n).max(start)
+    let mut p = text::grapheme_start(rope, pos.min(rope.len_chars()));
+    for _ in 0..n {
+        if p <= start {
+            break;
+        }
+        p = text::prev_grapheme(rope, p);
+    }
+    p.max(start)
 }
 
 /// Move right within the line. `allow_eol` lets the cursor sit just past
@@ -22,8 +30,15 @@ pub fn right(rope: &Rope, pos: usize, n: usize, allow_eol: bool) -> usize {
     let line = rope.char_to_line(pos.min(rope.len_chars()));
     let end = text::line_end(rope, line);
     let start = text::line_start(rope, line);
-    let max = if allow_eol || end == start { end } else { end - 1 };
-    (pos + n).min(max)
+    let max = if allow_eol || end == start { end } else { text::grapheme_start(rope, end - 1) };
+    let mut p = pos;
+    for _ in 0..n {
+        if p >= max {
+            break;
+        }
+        p = text::next_grapheme(rope, p);
+    }
+    p.min(max)
 }
 
 /// Vim `w` / `W`.

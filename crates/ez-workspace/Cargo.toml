@@ -10,5 +10,10 @@ anyhow.workspace = true
 dirs.workspace = true
 ignore.workspace = true
 nucleo-matcher.workspace = true
+regex.workspace = true
+globset.workspace = true
 serde.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

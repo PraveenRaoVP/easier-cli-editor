@@ -1,0 +1,51 @@
+name = "CMake (C / C++)"
+description = "A C or C++ executable with a small library and CTest tests"
+language = "C/C++"
+category = "native"
+tags = ["c", "cpp", "cmake", "ctest"]
+
+[[variable]]
+name = "project_name"
+prompt = "Project name"
+default = "hello"
+validate = "[A-Za-z][A-Za-z0-9_-]*"
+help = "letters, digits, '-' and '_', starting with a letter"
+
+[[variable]]
+name = "language"
+prompt = "Language"
+kind = "choice"
+choices = ["cpp", "c"]
+default = "cpp"
+
+[[variable]]
+name = "cxx_standard"
+prompt = "C++ standard"
+kind = "choice"
+choices = ["17", "20", "23"]
+default = "20"
+when = 'language == "cpp"'
+
+[[variable]]
+name = "c_standard"
+prompt = "C standard"
+kind = "choice"
+choices = ["11", "17"]
+default = "17"
+when = 'language == "c"'
+
+[[when]]
+path_glob = "**/*.c"
+condition = 'language == "c"'
+
+[[when]]
+path_glob = "**/*.h"
+condition = 'language == "c"'
+
+[[when]]
+path_glob = "**/*.cpp"
+condition = 'language == "cpp"'
+
+[[when]]
+path_glob = "**/*.hpp"
+condition = 'language == "cpp"'

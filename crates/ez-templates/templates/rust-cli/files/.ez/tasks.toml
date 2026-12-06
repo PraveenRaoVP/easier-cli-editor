@@ -1,0 +1,19 @@
+[tasks.build]
+command = "cargo build"
+group = "build"
+
+[tasks.run]
+command = "cargo run"
+group = "run"
+
+[tasks.test]
+command = "cargo test"
+group = "test"
+
+[tasks.lint]
+command = "cargo clippy --all-targets"
+group = "lint"
+
+[tasks.format]
+command = "cargo fmt"
+group = "format"

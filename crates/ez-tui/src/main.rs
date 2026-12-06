@@ -3,11 +3,25 @@
 mod app;
 mod clipboard;
 mod commands;
+mod dap_ui;
+mod db_ui;
+mod docker_ui;
 mod editor;
+mod event;
+mod git_ui;
+mod http_ui;
 mod input;
+mod jumps;
+mod lsp_ui;
+mod panel;
 mod render;
+mod search_ui;
+mod session;
+mod template_ui;
+mod term_ui;
 mod theme;
 mod ui;
+mod wrap;
 
 use std::io::stdout;
 use std::path::{Path, PathBuf};
@@ -16,8 +30,8 @@ use std::time::Duration;
 
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self as crossterm_event, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
@@ -124,13 +138,14 @@ fn main() -> anyhow::Result<()> {
         let _ = execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
     }
 
-    let mut app = app::App::new(root, files, kitty);
+    let (tx, rx) = mpsc::channel();
+    let events = event::EventTx::new(tx.clone());
+    let mut app = app::App::new(root, files, kitty, events);
     app.apply_mouse_capture();
 
-    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
-            if tx.send(ev).is_err() {
+        while let Ok(ev) = crossterm_event::read() {
+            if tx.send(event::AppEvent::Input(ev)).is_err() {
                 break;
             }
         }
@@ -153,29 +168,34 @@ fn main() -> anyhow::Result<()> {
             if app.should_quit {
                 break;
             }
-            // Wake up soon if highlighting was deferred while typing.
-            let timeout = if app.highlight_pending { Duration::from_millis(160) } else { Duration::from_millis(1000) };
+            // Wake up soon if work was deferred while typing.
+            let timeout = if app.wants_wakeup() { Duration::from_millis(160) } else { Duration::from_millis(1000) };
             match rx.recv_timeout(timeout) {
                 Ok(ev) => {
-                    app.handle_event(ev);
-                    // Drain queued events (fast typing, pastes, drags) before redrawing.
+                    app.handle_app_event(ev);
+                    // Drain queued events (fast typing, pastes, drags, PTY output) before redrawing.
                     for _ in 0..256 {
                         match rx.try_recv() {
-                            Ok(ev) => app.handle_event(ev),
+                            Ok(ev) => app.handle_app_event(ev),
                             Err(_) => break,
                         }
                         if app.should_quit {
                             break;
                         }
                     }
+                    app.after_events();
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => app.tick(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    app.tick();
+                    app.after_events();
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         Ok(())
     })();
 
+    app.shutdown();
     restore_terminal_extras();
     ratatui::restore();
     result

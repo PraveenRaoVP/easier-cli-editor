@@ -1,0 +1,64 @@
+name = "Spring Boot"
+description = "A Spring Boot web application (Maven or Gradle) with a REST controller and tests"
+language = "Java"
+category = "backend"
+tags = ["java", "spring", "spring-boot", "maven", "gradle", "web"]
+
+[[variable]]
+name = "project_name"
+prompt = "Artifact id"
+default = "demo"
+validate = "[a-z][a-z0-9-]*"
+help = "lowercase letters, digits and '-', starting with a letter"
+
+[[variable]]
+name = "group_id"
+prompt = "Group id"
+default = "com.example"
+validate = "[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*"
+help = "a reverse domain name such as com.example"
+
+[[variable]]
+name = "package"
+prompt = "Base package"
+default = "{{group_id}}.{{project_name|snake}}"
+validate = "[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*"
+help = "a Java package name such as com.example.demo"
+
+[[variable]]
+name = "java_version"
+prompt = "Java version"
+kind = "choice"
+choices = ["21", "17"]
+default = "21"
+
+[[variable]]
+name = "build_tool"
+prompt = "Build tool"
+kind = "choice"
+choices = ["maven", "gradle"]
+default = "maven"
+
+[[variable]]
+name = "boot_version"
+prompt = "Spring Boot version"
+default = "3.5.7"
+validate = "[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)?"
+
+[[when]]
+path_glob = "pom.xml"
+condition = 'build_tool == "maven"'
+
+[[when]]
+path_glob = "*.gradle"
+condition = 'build_tool == "gradle"'
+
+[[post_create]]
+description = "Add the Maven wrapper (./mvnw)"
+command = "mvn -q -N wrapper:wrapper"
+when = 'build_tool == "maven"'
+
+[[post_create]]
+description = "Add the Gradle wrapper (./gradlew)"
+command = "gradle wrapper"
+when = 'build_tool == "gradle"'

@@ -1,0 +1,31 @@
+# Laravel's skeleton is a large, frequently changing Composer project, so this template does not
+# embed it. It writes a README and .ez/tasks.toml, and the post-create step fetches the official
+# skeleton with Composer (network needed) and merges it into the project directory.
+name = "Laravel"
+description = "A Laravel application (the skeleton is fetched with Composer after creation)"
+language = "PHP"
+category = "backend"
+tags = ["php", "laravel", "composer", "web"]
+
+[[variable]]
+name = "project_name"
+prompt = "Project name"
+default = "laravel-app"
+validate = "[a-z][a-z0-9_-]*"
+help = "lowercase letters, digits, '-' and '_', starting with a letter"
+
+[[variable]]
+name = "database"
+prompt = "Database"
+kind = "choice"
+choices = ["sqlite", "mysql", "pgsql"]
+default = "sqlite"
+
+[[post_create]]
+description = "Download the Laravel skeleton with Composer"
+command = "composer create-project --no-interaction --prefer-dist laravel/laravel .laravel-skeleton && rm -f .laravel-skeleton/README.md && cp -a .laravel-skeleton/. . && rm -rf .laravel-skeleton"
+
+[[post_create]]
+description = "Use {{database}} in .env"
+command = "sed -i.bak 's/^DB_CONNECTION=.*/DB_CONNECTION={{database}}/' .env && rm -f .env.bak"
+when = 'database != "sqlite"'

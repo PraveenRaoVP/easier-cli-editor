@@ -85,10 +85,10 @@ impl StandardEngine {
                     t
                 })
                 .collect();
-            RegisterValue { parts, linewise: true }
+            RegisterValue { parts, linewise: true, blockwise: false }
         } else {
             let parts = ctx.sel.ranges().iter().map(|r| rope.slice(r.from()..r.to()).to_string()).collect();
-            RegisterValue { parts, linewise: false }
+            RegisterValue { parts, linewise: false, blockwise: false }
         }
     }
 
@@ -223,6 +223,28 @@ impl InputEngine for StandardEngine {
                 'y' => {
                     if let Some(s) = ctx.doc.redo() {
                         *ctx.sel = s;
+                    }
+                }
+                // Ctrl-/: kitty-protocol terminals report '/', legacy ones
+                // send 0x1F, which crossterm decodes as Ctrl-7 (and some
+                // front-ends as Ctrl-_).
+                '/' | '7' | '_' => {
+                    let rope = ctx.doc.rope().clone();
+                    let spans: Vec<(usize, usize)> = ctx
+                        .sel
+                        .ranges()
+                        .iter()
+                        .map(|r| {
+                            let a = rope.char_to_line(r.from());
+                            let mut b = rope.char_to_line(r.to());
+                            if b > a && r.to() == text::line_start(&rope, b) {
+                                b -= 1;
+                            }
+                            (a, b)
+                        })
+                        .collect();
+                    if let Err(e) = ops::toggle_comment(ctx, &spans) {
+                        fx.push(Effect::Message(e.into()));
                     }
                 }
                 'a' => *ctx.sel = Selection::single(Range::new(0, ctx.len())),
@@ -428,6 +450,11 @@ mod tests {
     use ez_core::{Document, Registers};
 
     fn run(text: &str, pos: usize, keys: &[Key]) -> (String, Selection) {
+        run_with(text, pos, keys, EditSettings::default()).0
+    }
+
+    fn run_with(text: &str, pos: usize, keys: &[Key], settings: EditSettings) -> ((String, Selection), Vec<Effect>) {
+        let mut fx = Vec::new();
         let mut doc = Document::from_str(text);
         let mut sel = Selection::point(pos);
         let mut regs = Registers::new();
@@ -442,11 +469,11 @@ mod tests {
                 search: &mut search,
                 sticky_col: &mut sticky,
                 view: ViewInfo::default(),
-                settings: EditSettings::default(),
+                settings,
             };
-            eng.handle_key(*k, &mut ctx);
+            fx.extend(eng.handle_key(*k, &mut ctx));
         }
-        (doc.text(), sel)
+        ((doc.text(), sel), fx)
     }
 
     fn s(k: KeyCode) -> Key {
@@ -473,5 +500,22 @@ mod tests {
         assert_eq!(t, "b\na\nc");
         let (t, _) = run("ab x ab", 0, &[Key::ctrl('d'), Key::ctrl('d'), Key::char('Z')]);
         assert_eq!(t, "Z x Z");
+    }
+
+    #[test]
+    fn ctrl_slash_toggles_comments() {
+        let st = EditSettings { line_comment: Some("#"), ..EditSettings::default() };
+        // Selection over two lines (kitty reports Ctrl-/).
+        let ((t, sel), _) = run_with("  a\n  b", 1, &[s(KeyCode::Down), Key::ctrl('/')], st);
+        assert_eq!(t, "  # a\n  # b");
+        assert_eq!(sel.primary(), Range::new(1, 7));
+        // Legacy terminals: Ctrl-7 / Ctrl-_; toggling back is one undo step.
+        let ((t, _), _) = run_with("# x", 0, &[Key::ctrl('7')], st);
+        assert_eq!(t, "x");
+        let ((t, _), _) = run_with("x", 0, &[Key::ctrl('_'), Key::ctrl('z')], st);
+        assert_eq!(t, "x");
+        let ((t, _), fx) = run_with("x", 0, &[Key::ctrl('/')], EditSettings::default());
+        assert_eq!(t, "x");
+        assert_eq!(fx, vec![Effect::Message(crate::ops::NO_COMMENTS.into())]);
     }
 }

@@ -49,6 +49,12 @@ pub enum Motion {
     HalfPageUp,
     PageDown,
     PageUp,
+    /// `'x` (line-wise, first non-blank) or `` `x `` (`exact`, char-wise
+    /// exclusive). `'` and `` ` `` as names mean the previous context mark.
+    Mark {
+        name: char,
+        exact: bool,
+    },
 }
 
 impl Motion {
@@ -69,6 +75,26 @@ impl Motion {
                 | Motion::HalfPageUp
                 | Motion::PageDown
                 | Motion::PageUp
+                | Motion::Mark { exact: false, .. }
+        )
+    }
+
+    /// Motions that are "jumps" in Vim: they record the position they
+    /// leave in the jump list and the `''` mark.
+    pub fn is_jump(&self) -> bool {
+        matches!(
+            self,
+            Motion::DocStart
+                | Motion::DocEnd
+                | Motion::SearchNext { .. }
+                | Motion::StarSearch { .. }
+                | Motion::MatchBracket
+                | Motion::ParagraphForward
+                | Motion::ParagraphBack
+                | Motion::ScreenTop
+                | Motion::ScreenMiddle
+                | Motion::ScreenBottom
+                | Motion::Mark { .. }
         )
     }
 
@@ -96,6 +122,8 @@ pub enum Operator {
     Upper,
     Lower,
     ToggleCase,
+    /// `gc`: toggle line comments.
+    Comment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +146,12 @@ pub enum Target {
     Line,
     /// Operator typed in Visual mode.
     Visual,
+    /// Visual-mode `X Y D C`: line-wise in Visual and Visual-Line mode; in
+    /// Visual-Block mode they act on the block, `eol` extending it to the
+    /// end of every line (`D`, `C`).
+    VisualLines {
+        eol: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +174,7 @@ pub enum Action {
     Repeat,
     Visual,
     VisualLine,
+    VisualBlock,
     Escape,
     CommandLine,
     Search {
@@ -157,6 +192,11 @@ pub enum Action {
     Window(crate::WindowCmd),
     NextTab,
     PrevTab,
+    Fold(crate::FoldCmd),
+    Jump {
+        target: crate::JumpTarget,
+        forward: bool,
+    },
     GotoDefinition,
     References,
     Hover,
@@ -167,6 +207,19 @@ pub enum Action {
     AddNextMatch,
     /// Visual-mode: swap anchor and head.
     SwapEnds,
+    /// Visual-mode `O`: in block mode move to the other corner of the
+    /// same line; otherwise like `o`.
+    SwapCorners,
+    /// Visual-mode `I` / `A`; in block mode inserts on every line.
+    VisualInsert {
+        append: bool,
+    },
+    /// `m{x}`
+    SetMark(char),
+    /// `Ctrl-o`
+    JumpOlder,
+    /// `Ctrl-i` / `Tab`
+    JumpNewer,
     /// Visual-mode: `iw`, `a(`... extends the selection.
     SelectObject {
         kind: ObjKind,
@@ -304,6 +357,18 @@ fn parse_motion(c: &mut Cursor) -> Step<Motion> {
             'N' => Motion::SearchNext { reverse: true },
             '*' => Motion::StarSearch { forward: true },
             '#' => Motion::StarSearch { forward: false },
+            '\'' | '`' => {
+                let Some(a) = c.next() else { return Step::More };
+                match char_arg(a) {
+                    Some(name @ ('a'..='z' | 'A'..='Z' | '\'' | '`' | '<' | '>')) => {
+                        Motion::Mark { name, exact: x == '`' }
+                    }
+                    _ => {
+                        c.i = start;
+                        return Step::No;
+                    }
+                }
+            }
             'f' | 'F' | 't' | 'T' => {
                 let Some(a) = c.next() else { return Step::More };
                 let Some(chr) = char_arg(a) else { return Step::No };
@@ -384,6 +449,7 @@ fn parse_operator(c: &mut Cursor) -> Step<(Operator, char)> {
                 Some('U') => (Operator::Upper, 'U'),
                 Some('u') => (Operator::Lower, 'u'),
                 Some('~') => (Operator::ToggleCase, '~'),
+                Some('c') => (Operator::Comment, 'c'),
                 _ => {
                     c.i = start;
                     return Step::No;
@@ -447,6 +513,9 @@ fn parse_action(c: &mut Cursor, visual: bool) -> Step<CmdKind> {
                 }
             }
             KeyCode::Char(']') => act(GotoDefinition),
+            KeyCode::Char('v') => act(VisualBlock),
+            KeyCode::Char('o') if !visual => act(JumpOlder),
+            KeyCode::Char('i') if !visual => act(JumpNewer),
             _ => Step::No,
         };
     }
@@ -460,19 +529,26 @@ fn parse_action(c: &mut Cursor, visual: bool) -> Step<CmdKind> {
         return match k.code {
             KeyCode::Delete => op(Operator::Delete, Motion::Right),
             KeyCode::Insert => act(Insert),
+            // Terminals without the kitty protocol send Ctrl-i as Tab.
+            KeyCode::Tab if !visual && k.mods == Mods::NONE => act(JumpNewer),
             _ => Step::No,
         };
     };
     if visual {
         return match x {
-            'o' | 'O' => act(SwapEnds),
+            'o' => act(SwapEnds),
+            'O' => act(SwapCorners),
             'v' => act(Visual),
             'V' => act(VisualLine),
+            'I' => act(VisualInsert { append: false }),
+            'A' => act(VisualInsert { append: true }),
             'x' => Step::Got(CmdKind::Operate(Operator::Delete, Target::Visual)),
             's' => Step::Got(CmdKind::Operate(Operator::Change, Target::Visual)),
-            'X' | 'D' => Step::Got(CmdKind::Operate(Operator::Delete, Target::Line)),
-            'Y' => Step::Got(CmdKind::Operate(Operator::Yank, Target::Line)),
-            'C' | 'S' | 'R' => Step::Got(CmdKind::Operate(Operator::Change, Target::Line)),
+            'X' => Step::Got(CmdKind::Operate(Operator::Delete, Target::VisualLines { eol: false })),
+            'D' => Step::Got(CmdKind::Operate(Operator::Delete, Target::VisualLines { eol: true })),
+            'Y' => Step::Got(CmdKind::Operate(Operator::Yank, Target::VisualLines { eol: false })),
+            'C' => Step::Got(CmdKind::Operate(Operator::Change, Target::VisualLines { eol: true })),
+            'S' | 'R' => Step::Got(CmdKind::Operate(Operator::Change, Target::Line)),
             'u' => Step::Got(CmdKind::Operate(Operator::Lower, Target::Visual)),
             'U' => Step::Got(CmdKind::Operate(Operator::Upper, Target::Visual)),
             '~' => Step::Got(CmdKind::Operate(Operator::ToggleCase, Target::Visual)),
@@ -531,6 +607,13 @@ fn parse_action(c: &mut Cursor, visual: bool) -> Step<CmdKind> {
                 None => Step::No,
             }
         }
+        'm' => {
+            let Some(a) = c.next() else { return Step::More };
+            match char_arg(a) {
+                Some(r) => act(SetMark(r)),
+                None => Step::No,
+            }
+        }
         'q' => {
             let Some(a) = c.next() else { return Step::More };
             match char_arg(a) {
@@ -551,6 +634,20 @@ fn parse_action(c: &mut Cursor, visual: bool) -> Step<CmdKind> {
                 KeyCode::Char('z') | KeyCode::Char('.') => act(ScrollCenter),
                 KeyCode::Char('t') | KeyCode::Enter => act(ScrollTop),
                 KeyCode::Char('b') | KeyCode::Char('-') => act(ScrollBottom),
+                KeyCode::Char('c') | KeyCode::Char('C') => act(Fold(crate::FoldCmd::Close)),
+                KeyCode::Char('o') | KeyCode::Char('O') | KeyCode::Char('v') => act(Fold(crate::FoldCmd::Open)),
+                KeyCode::Char('a') | KeyCode::Char('A') => act(Fold(crate::FoldCmd::Toggle)),
+                KeyCode::Char('R') => act(Fold(crate::FoldCmd::OpenAll)),
+                KeyCode::Char('M') => act(Fold(crate::FoldCmd::CloseAll)),
+                _ => Step::No,
+            }
+        }
+        '[' | ']' => {
+            let Some(a) = c.next() else { return Step::More };
+            let forward = x == ']';
+            match ch(a) {
+                Some('d') => act(Jump { target: crate::JumpTarget::Diagnostic, forward }),
+                Some('c') => act(Jump { target: crate::JumpTarget::GitHunk, forward }),
                 _ => Step::No,
             }
         }
@@ -628,7 +725,9 @@ fn parse_inner(keys: &[Key], visual: bool) -> Result<Parse, Parse> {
             return Ok(Parse::Done(Cmd { register, count, kind: CmdKind::Operate(op, Target::Line) }));
         }
         // `gUgU` style doubled g-operators
-        if ch(next) == Some('g') && matches!(op, Operator::Upper | Operator::Lower | Operator::ToggleCase) {
+        if ch(next) == Some('g')
+            && matches!(op, Operator::Upper | Operator::Lower | Operator::ToggleCase | Operator::Comment)
+        {
             match keys.get(c.i + 1).and_then(|k| ch(*k)) {
                 None => return Ok(Parse::More),
                 Some(k2) if k2 == line_key => {
@@ -728,5 +827,19 @@ mod tests {
         assert_eq!(p("f"), Parse::More);
         assert_eq!(p("dQ"), Parse::Invalid);
         assert_eq!(p("<C-w>"), Parse::More);
+        assert!(matches!(p("gcc"), Parse::Done(Cmd { kind: CmdKind::Operate(Operator::Comment, Target::Line), .. })));
+        assert!(matches!(p("gcgc"), Parse::Done(Cmd { kind: CmdKind::Operate(Operator::Comment, Target::Line), .. })));
+        assert!(matches!(
+            p("d'a"),
+            Parse::Done(Cmd {
+                kind: CmdKind::Operate(Operator::Delete, Target::Motion(Motion::Mark { name: 'a', exact: false })),
+                ..
+            })
+        ));
+        assert!(matches!(p("`a"), Parse::Done(Cmd { kind: CmdKind::Move(Motion::Mark { exact: true, .. }), .. })));
+        assert!(matches!(p("mx"), Parse::Done(Cmd { kind: CmdKind::Act(Action::SetMark('x')), .. })));
+        assert!(matches!(p("<Tab>"), Parse::Done(Cmd { kind: CmdKind::Act(Action::JumpNewer), .. })));
+        assert!(matches!(p("3<C-o>"), Parse::Done(Cmd { count: Some(3), kind: CmdKind::Act(Action::JumpOlder), .. })));
+        assert_eq!(p("'1"), Parse::Invalid);
     }
 }

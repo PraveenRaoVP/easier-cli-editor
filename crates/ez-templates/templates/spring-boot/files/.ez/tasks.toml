@@ -1,0 +1,33 @@
+{{#if build_tool == "maven"}}
+[tasks.run]
+command = "mvn spring-boot:run"
+group = "run"
+
+[tasks.build]
+command = "mvn package -DskipTests"
+group = "build"
+
+[tasks.test]
+command = "mvn test"
+group = "test"
+
+[tasks.clean]
+command = "mvn clean"
+group = "clean"
+{{else}}
+[tasks.run]
+command = "gradle bootRun"
+group = "run"
+
+[tasks.build]
+command = "gradle bootJar"
+group = "build"
+
+[tasks.test]
+command = "gradle test"
+group = "test"
+
+[tasks.clean]
+command = "gradle clean"
+group = "clean"
+{{/if}}

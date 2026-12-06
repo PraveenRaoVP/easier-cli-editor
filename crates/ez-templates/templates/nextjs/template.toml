@@ -1,0 +1,22 @@
+name = "Next.js"
+description = "A Next.js application using the App Router and TypeScript"
+language = "TypeScript"
+category = "frontend"
+tags = ["react", "nextjs", "typescript", "ssr", "npm"]
+
+[[variable]]
+name = "project_name"
+prompt = "Project name"
+default = "next-app"
+validate = "[a-z][a-z0-9._-]*"
+help = "an npm package name: lowercase letters, digits, '-', '.' and '_'"
+
+[[variable]]
+name = "description"
+prompt = "Description"
+default = "A Next.js application"
+optional = true
+
+[[post_create]]
+description = "Install npm dependencies"
+command = "npm install"

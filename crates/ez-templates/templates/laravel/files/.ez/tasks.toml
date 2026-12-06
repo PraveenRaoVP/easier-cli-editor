@@ -1,0 +1,21 @@
+[tasks.serve]
+command = "php artisan serve"
+group = "run"
+description = "Development server"
+
+[tasks.test]
+command = "php artisan test"
+group = "test"
+
+[tasks.migrate]
+command = "php artisan migrate"
+group = "other"
+
+[tasks.assets]
+command = "npm run dev"
+group = "run"
+description = "Vite dev server for front-end assets"
+
+[tasks.install]
+command = "composer install && npm install"
+group = "build"

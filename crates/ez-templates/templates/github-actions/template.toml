@@ -1,0 +1,49 @@
+# Infrastructure template: adds a CI workflow to an existing project (generate with overwrite into
+# the project root), so it does not run git init.
+name = "GitHub Actions CI"
+description = "A GitHub Actions workflow that builds and tests the project on push and pull request"
+category = "infra"
+tags = ["github", "ci", "actions", "infra"]
+git_init = false
+
+[[variable]]
+name = "language"
+prompt = "Project type"
+kind = "choice"
+choices = ["rust", "node", "python-uv", "java-maven", "java-gradle", "go", "cmake"]
+default = "rust"
+
+[[variable]]
+name = "branch"
+prompt = "Default branch"
+default = "main"
+validate = "[A-Za-z0-9._/-]+"
+
+[[variable]]
+name = "node_version"
+prompt = "Node.js version"
+default = "22"
+validate = "[0-9]+(\\.[0-9]+)*|lts/\\*"
+when = 'language == "node"'
+
+[[variable]]
+name = "python_version"
+prompt = "Python version"
+default = "3.13"
+validate = "[0-9]+\\.[0-9]+"
+when = 'language == "python-uv"'
+
+[[variable]]
+name = "java_version"
+prompt = "Java version"
+kind = "choice"
+choices = ["21", "17"]
+default = "21"
+when = 'language == "java-maven" || language == "java-gradle"'
+
+[[variable]]
+name = "go_version"
+prompt = "Go version"
+default = "stable"
+validate = "stable|[0-9]+\\.[0-9]+(\\.[0-9]+)?"
+when = 'language == "go"'

@@ -2,15 +2,27 @@
 //!
 //! The engine is UI-agnostic: it returns char ranges tagged with an index
 //! into [`HIGHLIGHT_NAMES`]. Front-ends map those names to colours.
+//!
+//! Parsing and highlighting run on a background thread owned by
+//! [`SyntaxEngine`]; the front-end asks for spans every frame, gets the latest
+//! finished result immediately, and is told through a notifier callback when
+//! a newer one is ready. Trees are kept per document and re-parsed
+//! incrementally. The same parse also yields syntax-based fold ranges.
+
+mod fold;
+mod highlight;
+mod worker;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use ropey::Rope;
-use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
-/// Capture names we ask grammars for. tree-sitter-highlight resolves a
-/// capture such as `function.method.call` to the longest matching prefix.
+use worker::{Job, Shared};
+
+/// Capture names we ask grammars for. A capture such as
+/// `function.method.call` resolves to the entry with the most matching parts.
 pub const HIGHLIGHT_NAMES: &[&str] = &[
     "attribute",
     "boolean",
@@ -151,49 +163,23 @@ pub fn detect(path: &Path, first_line: Option<&str>) -> Option<&'static str> {
     None
 }
 
-fn build_config(id: &str) -> Option<HighlightConfiguration> {
-    let js = tree_sitter_javascript::HIGHLIGHT_QUERY;
-    let jsx = tree_sitter_javascript::JSX_HIGHLIGHT_QUERY;
-    let ts = tree_sitter_typescript::HIGHLIGHTS_QUERY;
-    let (lang, query): (tree_sitter::Language, String) = match id {
-        "rust" => (tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY.into()),
-        "java" => (tree_sitter_java::LANGUAGE.into(), tree_sitter_java::HIGHLIGHTS_QUERY.into()),
-        "python" => (tree_sitter_python::LANGUAGE.into(), tree_sitter_python::HIGHLIGHTS_QUERY.into()),
-        "php" => (tree_sitter_php::LANGUAGE_PHP.into(), tree_sitter_php::HIGHLIGHTS_QUERY.into()),
-        "javascript" => (tree_sitter_javascript::LANGUAGE.into(), format!("{jsx}\n{js}")),
-        "jsx" => (tree_sitter_javascript::LANGUAGE.into(), format!("{jsx}\n{js}")),
-        "typescript" => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), format!("{ts}\n{js}")),
-        "tsx" => (tree_sitter_typescript::LANGUAGE_TSX.into(), format!("{ts}\n{jsx}\n{js}")),
-        "c" => (tree_sitter_c::LANGUAGE.into(), tree_sitter_c::HIGHLIGHT_QUERY.into()),
-        "cpp" => (
-            tree_sitter_cpp::LANGUAGE.into(),
-            format!("{}\n{}", tree_sitter_cpp::HIGHLIGHT_QUERY, tree_sitter_c::HIGHLIGHT_QUERY),
-        ),
-        "json" => (tree_sitter_json::LANGUAGE.into(), tree_sitter_json::HIGHLIGHTS_QUERY.into()),
-        "yaml" => (tree_sitter_yaml::LANGUAGE.into(), tree_sitter_yaml::HIGHLIGHTS_QUERY.into()),
-        "html" => (tree_sitter_html::LANGUAGE.into(), tree_sitter_html::HIGHLIGHTS_QUERY.into()),
-        "css" => (tree_sitter_css::LANGUAGE.into(), tree_sitter_css::HIGHLIGHTS_QUERY.into()),
-        "bash" => (tree_sitter_bash::LANGUAGE.into(), tree_sitter_bash::HIGHLIGHT_QUERY.into()),
-        "markdown" => (tree_sitter_md::LANGUAGE.into(), tree_sitter_md::HIGHLIGHT_QUERY_BLOCK.into()),
-        _ => return None,
-    };
-    let mut cfg = HighlightConfiguration::new(lang, id, &query, "", "").ok()?;
-    cfg.configure(HIGHLIGHT_NAMES);
-    Some(cfg)
-}
-
 /// Files above this size are not highlighted (keeps the editor responsive).
 pub const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
 struct Cached {
     version: u64,
+    lang: String,
     spans: Vec<Span>,
+    folds: Option<Vec<(usize, usize)>>,
 }
 
+/// Highlighting and fold ranges for open documents, computed on a worker
+/// thread. Documents are identified by a caller-chosen `key`.
 pub struct SyntaxEngine {
-    configs: HashMap<String, Option<HighlightConfiguration>>,
-    highlighter: Highlighter,
+    shared: Arc<Shared>,
     cache: HashMap<u64, Cached>,
+    /// The last (version, language) posted to the worker, per key.
+    requested: HashMap<u64, (u64, String)>,
 }
 
 impl Default for SyntaxEngine {
@@ -202,103 +188,120 @@ impl Default for SyntaxEngine {
     }
 }
 
+impl Drop for SyntaxEngine {
+    fn drop(&mut self) {
+        self.shared.shutdown();
+    }
+}
+
 impl SyntaxEngine {
+    /// Create an engine and start its worker thread.
     pub fn new() -> Self {
-        SyntaxEngine { configs: HashMap::new(), highlighter: Highlighter::new(), cache: HashMap::new() }
+        let shared = Arc::new(Shared::default());
+        worker::spawn(shared.clone());
+        SyntaxEngine { shared, cache: HashMap::new(), requested: HashMap::new() }
     }
 
-    pub fn supports(&mut self, lang: &str) -> bool {
-        self.config(lang).is_some()
+    /// Install a callback the worker calls (on its own thread) whenever a
+    /// result is ready; the front-end should schedule a redraw, after which
+    /// [`highlights`](Self::highlights) returns the new spans.
+    pub fn set_notifier(&mut self, notify: impl Fn() + Send + Sync + 'static) {
+        *self.shared.notifier.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(notify));
     }
 
-    fn config(&mut self, lang: &str) -> Option<&HighlightConfiguration> {
-        self.configs.entry(lang.to_string()).or_insert_with(|| build_config(lang)).as_ref()
+    /// Whether `lang` has a grammar and its queries compile.
+    pub fn supports(&self, lang: &str) -> bool {
+        self.shared.config(lang).is_some()
     }
 
-    /// Highlight spans for a document, recomputed only when `version`
-    /// changes. `key` identifies the document (e.g. its id).
+    /// Move finished results from the worker into the cache.
+    fn collect(&mut self) {
+        let (done, folds): (Vec<_>, Vec<_>) = {
+            let mut q = self.shared.queue();
+            (q.results.drain().collect(), q.folds.drain().collect())
+        };
+        for (key, d) in done {
+            self.cache.insert(key, Cached { version: d.version, lang: d.lang, spans: d.spans, folds: None });
+        }
+        for (key, (version, f)) in folds {
+            if let Some(c) = self.cache.get_mut(&key)
+                && c.version == version
+            {
+                c.folds = Some(f);
+            }
+        }
+    }
+
+    /// Highlight spans for a document: sorted, non-overlapping char ranges.
     ///
-    /// With `allow_recompute == false` a stale result is returned if one
-    /// exists; front-ends use this to defer re-highlighting large files
-    /// until typing pauses.
-    pub fn highlights(&mut self, key: u64, version: u64, lang: &str, rope: &Rope, allow_recompute: bool) -> &[Span] {
-        let cached = self.cache.get(&key);
-        let fresh = cached.is_some_and(|c| c.version == version);
-        if !fresh && (allow_recompute || cached.is_none()) {
-            let spans = self.compute(lang, rope).unwrap_or_default();
-            self.cache.insert(key, Cached { version, spans });
-        }
-        &self.cache[&key].spans
-    }
-
-    /// Whether the cached highlights for `key` are older than `version`.
-    pub fn is_stale(&self, key: u64, version: u64) -> bool {
-        self.cache.get(&key).is_some_and(|c| c.version != version)
-    }
-
-    pub fn forget(&mut self, key: u64) {
-        self.cache.remove(&key);
-    }
-
-    fn compute(&mut self, lang: &str, rope: &Rope) -> Option<Vec<Span>> {
-        if rope.len_bytes() > MAX_HIGHLIGHT_BYTES {
-            return None;
-        }
-        let source = rope.to_string();
-        // Borrow juggling: take the config out while highlighting.
-        self.config(lang)?;
-        let cfg = self.configs.get(lang)?.as_ref()?;
-        let events = self.highlighter.highlight(cfg, source.as_bytes(), None, None, |_| None).ok()?;
-        let mut stack: Vec<usize> = Vec::new();
-        let mut spans = Vec::new();
-        for ev in events {
-            match ev.ok()? {
-                HighlightEvent::HighlightStart(h) => stack.push(h.0),
-                HighlightEvent::HighlightEnd => {
-                    stack.pop();
-                }
-                HighlightEvent::Source { start, end } => {
-                    if let Some(&h) = stack.last()
-                        && end > start
-                    {
-                        spans.push(Span { start: rope.byte_to_char(start), end: rope.byte_to_char(end), highlight: h });
-                    }
+    /// Never blocks. If the cached result is older than `version` (or was
+    /// made for another language) a job is posted to the worker and the
+    /// previous spans are returned, clamped to the current text length
+    /// (empty the first time). When the job finishes the notifier fires and
+    /// the next call returns the fresh spans.
+    pub fn highlights(&mut self, key: u64, version: u64, lang: &str, rope: &Rope) -> &[Span] {
+        self.collect();
+        let fresh = self.cache.get(&key).is_some_and(|c| c.version == version && c.lang == lang);
+        if !fresh {
+            let posted = self.requested.get(&key).is_some_and(|(v, l)| *v == version && l == lang);
+            if !posted {
+                if rope.len_bytes() > MAX_HIGHLIGHT_BYTES || language_info(lang).is_none() {
+                    self.requested.remove(&key);
+                    self.shared.forget(key);
+                    let c = Cached { version, lang: lang.to_string(), spans: Vec::new(), folds: None };
+                    self.cache.insert(key, c);
+                } else {
+                    self.requested.insert(key, (version, lang.to_string()));
+                    self.shared.submit(key, Job { version, lang: lang.to_string(), rope: rope.clone() });
                 }
             }
         }
-        Some(spans)
+        let Some(c) = self.cache.get_mut(&key) else { return &[] };
+        if c.version != version {
+            // Spans of an older version may run past the end of the text.
+            let len = rope.len_chars();
+            let n = c.spans.partition_point(|s| s.start < len);
+            c.spans.truncate(n);
+            if let Some(last) = c.spans.last_mut() {
+                last.end = last.end.min(len);
+            }
+        }
+        &c.spans
+    }
+
+    /// Whether a result for `key` is still being computed, i.e. the spans
+    /// [`highlights`](Self::highlights) returned are older than `version`.
+    pub fn is_stale(&self, key: u64, version: u64) -> bool {
+        self.requested.contains_key(&key) && self.cache.get(&key).is_none_or(|c| c.version != version)
+    }
+
+    /// Fold ranges from the syntax tree for `version` of the document:
+    /// 0-based `(header_line, last_line)` pairs, inclusive, sorted by header,
+    /// at most one per header. Folding a range keeps the header visible and
+    /// hides the lines after it up to `last_line`; a closing `}`/`)`/`]`/end
+    /// tag that starts the node's last line stays visible (it is excluded
+    /// from the range).
+    ///
+    /// Returns `None` when no tree for exactly this version is available yet
+    /// (or the language has no grammar, or the file is too large), so the
+    /// caller can fall back to indentation folding. Cheap: the ranges are
+    /// computed on the worker together with the highlights.
+    pub fn fold_ranges(&self, key: u64, version: u64) -> Option<Vec<(usize, usize)>> {
+        if let Some((v, f)) = self.shared.queue().folds.get(&key)
+            && *v == version
+        {
+            return Some(f.clone());
+        }
+        self.cache.get(&key).filter(|c| c.version == version).and_then(|c| c.folds.clone())
+    }
+
+    /// Drop everything kept for a closed document.
+    pub fn forget(&mut self, key: u64) {
+        self.cache.remove(&key);
+        self.requested.remove(&key);
+        self.shared.forget(key);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_languages() {
-        assert_eq!(detect(Path::new("src/Main.java"), None), Some("java"));
-        assert_eq!(detect(Path::new("app/main.py"), None), Some("python"));
-        assert_eq!(detect(Path::new("x.component.ts"), None), Some("typescript"));
-        assert_eq!(detect(Path::new("script"), Some("#!/usr/bin/env python3")), Some("python"));
-        assert_eq!(detect(Path::new("CMakeLists.txt"), None), None);
-    }
-
-    #[test]
-    fn all_grammars_build() {
-        let mut eng = SyntaxEngine::new();
-        for l in LANGUAGES {
-            assert!(eng.supports(l.id), "grammar {} failed to build", l.id);
-        }
-    }
-
-    #[test]
-    fn highlights_java() {
-        let mut eng = SyntaxEngine::new();
-        let rope = Rope::from_str("public class A { // hi\n  String s = \"x\"; }");
-        let spans = eng.highlights(1, 0, "java", &rope, true).to_vec();
-        let kw = HIGHLIGHT_NAMES.iter().position(|n| *n == "keyword").unwrap();
-        let comment = HIGHLIGHT_NAMES.iter().position(|n| *n == "comment").unwrap();
-        assert!(spans.iter().any(|s| s.highlight == kw && s.start == 0));
-        assert!(spans.iter().any(|s| s.highlight == comment));
-    }
-}
+mod tests;

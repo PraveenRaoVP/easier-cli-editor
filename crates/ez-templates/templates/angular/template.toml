@@ -1,0 +1,19 @@
+# A minimal standalone, zoneless Angular 20 application written out offline (no `ng new`).
+# Angular templates use `{{ expr }}` interpolation: spaced or non-identifier forms pass through
+# the placeholder engine untouched; the tight form `{{name}}` is escaped as `\{{name}}`.
+name = "Angular"
+description = "A standalone, zoneless Angular application built with the Angular CLI"
+language = "TypeScript"
+category = "frontend"
+tags = ["typescript", "angular", "spa", "npm"]
+
+[[variable]]
+name = "project_name"
+prompt = "Project name"
+default = "angular-app"
+validate = "[a-z][a-z0-9-]*"
+help = "lowercase letters, digits and '-', starting with a letter"
+
+[[post_create]]
+description = "Install npm dependencies"
+command = "npm install"

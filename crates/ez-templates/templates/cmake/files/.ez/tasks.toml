@@ -1,0 +1,23 @@
+[tasks.configure]
+command = "cmake -B build -DCMAKE_BUILD_TYPE=Debug"
+group = "build"
+description = "Configure the build directory"
+
+[tasks.build]
+command = "cmake --build build"
+depends_on = ["configure"]
+group = "build"
+
+[tasks.test]
+command = "ctest --test-dir build --output-on-failure"
+depends_on = ["build"]
+group = "test"
+
+[tasks.run]
+command = "./build/{{project_name}}"
+depends_on = ["build"]
+group = "run"
+
+[tasks.clean]
+command = "rm -rf build"
+group = "clean"

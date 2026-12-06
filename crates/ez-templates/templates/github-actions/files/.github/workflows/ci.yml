@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [{{branch}}]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+{{#if language == "rust"}}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+{{else if language == "node"}}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "{{node_version}}"
+          cache: npm
+      - run: npm ci
+      - run: npm run build --if-present
+      - run: npm test --if-present
+{{else if language == "python-uv"}}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "{{python_version}}"
+      - run: uv sync --all-groups
+      - run: uv run pytest
+{{else if language == "java-maven"}}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "{{java_version}}"
+          cache: maven
+      - run: mvn -B verify
+{{else if language == "java-gradle"}}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "{{java_version}}"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: gradle build
+{{else if language == "go"}}
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "{{go_version}}"
+      - run: go vet ./...
+      - run: go test ./...
+{{else if language == "cmake"}}
+      - run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+{{/if}}

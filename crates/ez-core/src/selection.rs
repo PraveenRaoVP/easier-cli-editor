@@ -34,6 +34,10 @@ impl Range {
     pub fn to_inclusive(&self, len: usize) -> usize {
         (self.to() + 1).min(len)
     }
+    /// End of an inclusive range that covers the whole grapheme cluster at `to()`.
+    pub fn to_inclusive_in(&self, rope: &ropey::Rope) -> usize {
+        crate::text::next_grapheme(rope, self.to()).min(rope.len_chars())
+    }
     pub fn map(&self, tx: &Transaction) -> Range {
         if self.is_empty() {
             let p = tx.map_pos(self.head, Assoc::After);

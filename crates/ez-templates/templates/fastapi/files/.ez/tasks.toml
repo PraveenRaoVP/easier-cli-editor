@@ -1,0 +1,19 @@
+[tasks.sync]
+command = "uv sync"
+group = "build"
+description = "Install dependencies"
+
+[tasks.run]
+command = "uv run fastapi dev app/main.py"
+group = "run"
+description = "Development server with reload"
+
+[tasks.test]
+command = "uv run pytest"
+group = "test"
+{{#if use_docker}}
+
+[tasks.docker-build]
+command = "docker build -t {{project_name}} ."
+group = "deploy"
+{{/if}}

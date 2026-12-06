@@ -17,11 +17,19 @@ pub struct View {
     pub scroll_line: usize,
     pub scroll_col: usize,
     pub sticky_col: Option<usize>,
+    pub folds: ez_core::fold::Folds,
 }
 
 impl View {
     pub fn new(doc: DocId) -> Self {
-        View { doc, sel: Selection::point(0), scroll_line: 0, scroll_col: 0, sticky_col: None }
+        View {
+            doc,
+            sel: Selection::point(0),
+            scroll_line: 0,
+            scroll_col: 0,
+            sticky_col: None,
+            folds: ez_core::fold::Folds::default(),
+        }
     }
 }
 
@@ -106,6 +114,13 @@ impl Layout {
                 a.set_ratio(split_id, r);
                 b.set_ratio(split_id, r);
             }
+        }
+    }
+
+    fn max_split_id(&self) -> u64 {
+        match self {
+            Layout::Pane(_) => 0,
+            Layout::Split { id, a, b, .. } => (*id).max(a.max_split_id()).max(b.max_split_id()),
         }
     }
 
@@ -212,6 +227,20 @@ impl Editor {
             let same = p == path || (canon.is_some() && p.canonicalize().ok() == canon);
             same.then_some(*id)
         })
+    }
+
+    /// Replace the layout and panes (restoring a session).
+    pub fn restore_layout(&mut self, layout: Layout, panes: HashMap<PaneId, Pane>, focused: PaneId) {
+        let mut ids = Vec::new();
+        layout.panes(&mut ids);
+        if ids.is_empty() || ids.iter().any(|p| !panes.contains_key(p)) || !panes.contains_key(&focused) {
+            return;
+        }
+        self.next_pane = ids.iter().map(|p| p.0).max().unwrap_or(0) + 1;
+        self.next_split = layout.max_split_id() + 1;
+        self.layout = layout;
+        self.panes = panes;
+        self.focused = focused;
     }
 
     pub fn add_doc(&mut self, doc: Document) -> DocId {

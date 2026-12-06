@@ -1,0 +1,43 @@
+# Infrastructure template: meant to be added to an existing project (generate with overwrite into
+# the project root; conflicting files are flagged in the plan), so it does not run git init.
+name = "Docker Compose"
+description = "A compose.yaml with an app service and optional PostgreSQL and Redis"
+category = "infra"
+tags = ["docker", "compose", "postgres", "redis", "infra"]
+git_init = false
+
+[[variable]]
+name = "project_name"
+prompt = "Compose project name"
+default = "app"
+validate = "[a-z0-9][a-z0-9_-]*"
+help = "lowercase letters, digits, '-' and '_'"
+
+[[variable]]
+name = "build_app"
+prompt = "Add an app service built from ./Dockerfile?"
+kind = "bool"
+default = true
+
+[[variable]]
+name = "app_port"
+prompt = "App port"
+default = "8080"
+validate = "[0-9]{1,5}"
+when = "build_app"
+
+[[variable]]
+name = "use_postgres"
+prompt = "Add PostgreSQL?"
+kind = "bool"
+default = true
+
+[[variable]]
+name = "use_redis"
+prompt = "Add Redis?"
+kind = "bool"
+default = false
+
+[[when]]
+path_glob = ".env.example"
+condition = "use_postgres"

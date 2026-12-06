@@ -19,8 +19,8 @@ any moment.
 
 ## Status
 
-**Phase 1 (foundation) is implemented.** See [docs/ROADMAP.md](docs/ROADMAP.md) for
-what is done and what comes next (LSP, Git, terminal, tasks, AI, debugging, templates…).
+**Phases 1 (foundation), 2 (developer tooling) and 3 (advanced IDE) are implemented.** See
+[docs/ROADMAP.md](docs/ROADMAP.md) for what is done and what comes next (AI, plugins…).
 
 * Modal Vim engine: motions, operators, text objects, counts, registers, macros, dot-repeat, undo groups
 * Standard (mouse-first) editing engine
@@ -31,7 +31,24 @@ what is done and what comes next (LSP, Git, terminal, tasks, AI, debugging, temp
 * Fuzzy file finder (Ctrl-P), command palette (F1), `:` commands with completion and history
 * tree-sitter highlighting: Java, Python, PHP, JavaScript, TypeScript/TSX, C, C++, Rust, JSON, YAML, HTML, CSS, Bash, Markdown
 * Regex search with incremental highlighting, `:s` substitution
-* Buffer-word autocompletion
+* Language servers (Java, Python, PHP, JS/TS, C/C++, Rust, JSON, YAML, Bash, HTML, CSS…): completion,
+  hover, signature help, go to definition/references, rename, code actions, formatting, inline diagnostics
+* Code folding (indent-based)
+* Project-wide search and replace with preview (Alt-F)
+* Git screen in the spirit of GitHub Desktop (Alt-G): stage files, hunks or single lines, commit/amend,
+  history graph, branches, stashes, cherry-pick, revert, merge/rebase with conflict resolution,
+  push/pull/fetch, GitHub pull requests via `gh`; change signs in the editor gutter
+* Integrated terminals (Alt-T): several PTYs, splits, shell picker, searchable scrollback
+* Tasks detected from Maven, Gradle, npm/pnpm/yarn, uv/pip, composer, Cargo, CMake and Make, plus `.ez/tasks.toml`
+* Bottom panel with Problems, Output, Terminal, Results, Debug and Console (Alt-J)
+* Debugger (DAP): breakpoints, conditional / hit-count breakpoints and logpoints, stepping, call stack,
+  variables, watches, a debug console; lldb-dap, gdb, debugpy, vscode-js-debug; `.ez/launch.toml` or `.vscode/launch.json`
+* New projects from templates (`:newproject`): Spring Boot, FastAPI, Laravel, Angular, React+Vite, Next.js,
+  CMake, Rust, Docker Compose, GitHub Actions, plus your own in `~/.config/ez/templates`
+* Database explorer (`:db`): SQLite, PostgreSQL, MySQL/MariaDB, MongoDB; SQL from any buffer, results grid, export
+* API client: `.http` files, environments, response chaining, cURL / OpenAPI / Postman import (Alt-Enter sends)
+* Docker and Compose manager (`:docker`) with environment profiles (`.ez/profiles.toml`)
+* Sessions: open files, layout, folds, terminals, marks and breakpoints come back when you reopen a workspace
 * Layered TOML settings (global and per workspace), recent workspaces
 * System clipboard via wl-clipboard, xclip/xsel or OSC 52
 
@@ -46,13 +63,21 @@ cargo install --path crates/ez-tui  # install `ez` into ~/.cargo/bin
 ```
 
 Inside ez: **F1** command palette · **Ctrl-P** open file · **F2** switch interaction
-mode · **Alt-E** explorer · **`:help`** full key reference ([docs/KEYBINDINGS.md](docs/KEYBINDINGS.md)).
+mode · **Alt-E** explorer · **Alt-F** search · **Alt-G** git · **Alt-T** terminal ·
+**Alt-J** panel · **`:help`** full key reference ([docs/KEYBINDINGS.md](docs/KEYBINDINGS.md)).
 
 ## Configuration
 
 `:config` opens `~/.config/ez/config.toml`; `:config workspace` opens
 `<project>/.ez/settings.toml`, whose keys override the global file. Changes apply when
 you save. `ez --print-config` prints the defaults.
+
+## Language servers
+
+ez starts the language server for a file's language when its command is on `PATH`
+(for example `clangd`, `rust-analyzer`, `basedpyright-langserver`,
+`typescript-language-server`, `jdtls`, `intelephense`). `:lsp` lists what is running and
+what to install. Set `EZ_NO_LSP=1` to disable language servers.
 
 ## Terminal support
 

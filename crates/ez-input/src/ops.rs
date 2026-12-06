@@ -10,11 +10,14 @@ pub struct EditSettings {
     pub tab_width: usize,
     pub expand_tab: bool,
     pub auto_indent: bool,
+    /// Line-comment token of the document's language (`//`, `#`), used by
+    /// comment toggling. `None` when the language has no line comments.
+    pub line_comment: Option<&'static str>,
 }
 
 impl Default for EditSettings {
     fn default() -> Self {
-        EditSettings { tab_width: 4, expand_tab: true, auto_indent: true }
+        EditSettings { tab_width: 4, expand_tab: true, auto_indent: true, line_comment: None }
     }
 }
 
@@ -303,6 +306,61 @@ pub fn shift_lines(ctx: &mut EditCtx, lines: &[(usize, usize)], dedent: bool, ti
     let tx = Transaction::from_changes(changes);
     let after = before.map(&tx);
     *ctx.sel = ctx.doc.apply_with_selection(tx, &before, after);
+}
+
+/// Message shown when comment toggling is used on a language without
+/// line comments.
+pub const NO_COMMENTS: &str = "Comments are not supported for this file type";
+
+/// Toggle line comments on each span of lines `[first, last]`, the way
+/// vim-commentary and Neovim's `gc` do: when every non-blank line of a span
+/// is commented, the token (and one following space) is removed; otherwise
+/// `token + " "` is inserted on every non-blank line at the span's minimum
+/// indentation. Blank lines are left alone. The selection is mapped
+/// through the edit, which is a single transaction (one undo step).
+pub fn toggle_comment(ctx: &mut EditCtx, spans: &[(usize, usize)]) -> Result<(), &'static str> {
+    let token = ctx.settings.line_comment.ok_or(NO_COMMENTS)?;
+    let rope = ctx.doc.rope().clone();
+    let tlen = token.chars().count();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut changes = Vec::new();
+    for &(a, b) in spans {
+        // (line start, indentation width in chars, text after the indentation)
+        let lines: Vec<(usize, usize, String)> = (a.min(b)..=a.max(b))
+            .filter(|l| *l < text::line_count(&rope) && seen.insert(*l))
+            .filter_map(|l| {
+                let t = text::line_text(&rope, l);
+                let body = t.trim_start_matches([' ', '\t']);
+                (!body.trim().is_empty()).then(|| {
+                    let indent = t.chars().count() - body.chars().count();
+                    (text::line_start(&rope, l), indent, body.to_string())
+                })
+            })
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        if lines.iter().all(|(_, _, body)| body.starts_with(token)) {
+            for (ls, indent, body) in &lines {
+                let at = ls + indent;
+                let space = usize::from(body.chars().nth(tlen) == Some(' '));
+                changes.push(Change::delete(at, at + tlen + space));
+            }
+        } else {
+            let min = lines.iter().map(|(_, i, _)| *i).min().unwrap_or(0);
+            for (ls, _, _) in &lines {
+                changes.push(Change::insert(ls + min, format!("{token} ")));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let tx = Transaction::from_changes(changes);
+    let before = ctx.sel.clone();
+    let after = before.map(&tx);
+    *ctx.sel = ctx.doc.apply_with_selection(tx, &before, after);
+    Ok(())
 }
 
 /// Jump to the next/previous search match. Returns `(start, end)` of the

@@ -64,6 +64,8 @@ pub struct EditorConfig {
     pub mouse_scroll_lines: usize,
     pub autocomplete: bool,
     pub autocomplete_min_chars: usize,
+    /// Soft-wrap long lines at the window edge (`:set wrap`).
+    pub wrap: bool,
 }
 
 impl Default for EditorConfig {
@@ -77,6 +79,7 @@ impl Default for EditorConfig {
             cursorline: true,
             clipboard_unnamed: false,
             mouse_scroll_lines: 3,
+            wrap: false,
             autocomplete: true,
             autocomplete_min_chars: 2,
         }
@@ -93,6 +96,8 @@ pub struct UiConfig {
     pub show_explorer: bool,
     /// Use Nerd Font glyphs in the explorer and tabs.
     pub icons: bool,
+    /// Reopen the files, layout and terminals of the last session.
+    pub restore_session: bool,
 }
 
 impl Default for UiConfig {
@@ -103,6 +108,7 @@ impl Default for UiConfig {
             explorer_width: 30,
             show_explorer: true,
             icons: false,
+            restore_session: true,
         }
     }
 }
@@ -129,6 +135,7 @@ clipboard_unnamed = false    # true = yank/delete also go to the system clipboar
 mouse_scroll_lines = 3
 autocomplete = true
 autocomplete_min_chars = 2
+wrap = false                 # soft-wrap long lines (:set wrap)
 
 [ui]
 interaction_mode = "hybrid"  # vim | mouse | hybrid
@@ -136,6 +143,7 @@ theme = "tokyonight"         # tokyonight | terminal
 explorer_width = 30
 show_explorer = true
 icons = false                # true if your terminal font is a Nerd Font
+restore_session = true       # reopen files, layout and terminals when ez starts without files
 "#;
 
 pub fn global_config_path() -> Option<PathBuf> {

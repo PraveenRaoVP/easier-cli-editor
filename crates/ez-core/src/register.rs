@@ -13,11 +13,14 @@ pub struct RegisterValue {
     /// One entry per cursor that yanked; a single entry for normal use.
     pub parts: Vec<String>,
     pub linewise: bool,
+    /// A Vim block (`Ctrl-v`) yank: one part per line of the block, pasted
+    /// as a rectangle.
+    pub blockwise: bool,
 }
 
 impl RegisterValue {
     pub fn new(text: impl Into<String>, linewise: bool) -> Self {
-        RegisterValue { parts: vec![text.into()], linewise }
+        RegisterValue { parts: vec![text.into()], linewise, blockwise: false }
     }
     pub fn text(&self) -> String {
         self.parts.join("\n")

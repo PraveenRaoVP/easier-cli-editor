@@ -1,0 +1,17 @@
+[tasks.install]
+command = "npm install"
+group = "build"
+
+[tasks.dev]
+command = "npm run dev"
+group = "run"
+description = "Next.js dev server on http://localhost:3000"
+
+[tasks.build]
+command = "npm run build"
+group = "build"
+
+[tasks.start]
+command = "npm start"
+depends_on = ["build"]
+group = "run"

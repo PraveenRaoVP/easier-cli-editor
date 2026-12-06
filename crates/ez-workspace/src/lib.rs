@@ -3,6 +3,7 @@
 
 pub mod fuzzy;
 pub mod recent;
+pub mod search;
 pub mod tree;
 
 use std::fs;

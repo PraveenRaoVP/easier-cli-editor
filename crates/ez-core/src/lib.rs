@@ -6,6 +6,7 @@
 //! and [`textobject`].
 
 pub mod document;
+pub mod fold;
 pub mod history;
 pub mod key;
 pub mod movement;

@@ -1,0 +1,43 @@
+name = "FastAPI"
+description = "A FastAPI web service managed with uv, with pytest tests and an optional Dockerfile"
+language = "Python"
+category = "backend"
+tags = ["python", "fastapi", "uv", "web", "api"]
+
+[[variable]]
+name = "project_name"
+prompt = "Project name"
+default = "fastapi-app"
+validate = "[a-z][a-z0-9_-]*"
+help = "lowercase letters, digits, '-' and '_', starting with a letter"
+
+[[variable]]
+name = "description"
+prompt = "Description"
+default = "A FastAPI service"
+optional = true
+
+[[variable]]
+name = "python_version"
+prompt = "Python version"
+kind = "choice"
+choices = ["3.13", "3.12", "3.11"]
+default = "3.13"
+
+[[variable]]
+name = "use_docker"
+prompt = "Add a Dockerfile?"
+kind = "bool"
+default = false
+
+[[when]]
+path_glob = "Dockerfile"
+condition = "use_docker"
+
+[[when]]
+path_glob = ".dockerignore"
+condition = "use_docker"
+
+[[post_create]]
+description = "Create the virtual environment and install dependencies"
+command = "uv sync"

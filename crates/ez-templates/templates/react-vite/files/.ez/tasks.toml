@@ -1,0 +1,16 @@
+[tasks.install]
+command = "npm install"
+group = "build"
+
+[tasks.dev]
+command = "npm run dev"
+group = "run"
+description = "Vite dev server on http://localhost:5173"
+
+[tasks.build]
+command = "npm run build"
+group = "build"
+
+[tasks.preview]
+command = "npm run preview"
+group = "run"

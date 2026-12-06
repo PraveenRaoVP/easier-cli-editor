@@ -1,0 +1,25 @@
+name = "Rust CLI"
+description = "A Rust command-line application built with Cargo"
+language = "Rust"
+category = "native"
+tags = ["rust", "cargo", "cli"]
+
+[[variable]]
+name = "project_name"
+prompt = "Crate name"
+default = "hello-cli"
+validate = "[a-z][a-z0-9_-]*"
+help = "lowercase letters, digits, '-' and '_', starting with a letter"
+
+[[variable]]
+name = "description"
+prompt = "Description"
+default = "A command-line tool"
+optional = true
+
+[[variable]]
+name = "edition"
+prompt = "Rust edition"
+kind = "choice"
+choices = ["2024", "2021"]
+default = "2024"

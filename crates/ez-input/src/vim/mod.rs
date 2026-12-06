@@ -10,7 +10,7 @@ pub mod parser;
 mod tests;
 
 use ez_core::register::RegisterValue;
-use ez_core::{Change, Key, KeyCode, Range, Selection, movement as mv, text, textobject as to};
+use ez_core::{Change, Key, KeyCode, Range, Selection, Transaction, movement as mv, text, textobject as to};
 
 use crate::ops::{self, EditCtx};
 use crate::{CursorStyle, Effect, InputEngine, LspRequest, Scroll, SelectionKind};
@@ -23,6 +23,25 @@ pub enum Mode {
     Replace,
     Visual,
     VisualLine,
+    VisualBlock,
+}
+
+/// The size of the Visual area a change was made on, so `.` can apply it
+/// to an area of the same size at the cursor.
+#[derive(Debug, Clone, Copy)]
+enum VisualRepeat {
+    /// Char-wise: on one line `last` is the number of extra chars; across
+    /// lines it is the char column the area ended at.
+    Chars {
+        lines: usize,
+        last: usize,
+    },
+    Lines(usize),
+    Block {
+        lines: usize,
+        width: usize,
+        dollar: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -30,6 +49,26 @@ struct RecordedChange {
     register: Option<char>,
     count: Option<usize>,
     body: Vec<Key>,
+    visual: Option<VisualRepeat>,
+}
+
+/// One line of a Visual-Block selection: `[start, end)` and whether the
+/// line ends before the block's left column.
+#[derive(Debug, Clone, Copy)]
+struct BlockSpan {
+    line: usize,
+    start: usize,
+    end: usize,
+    short: bool,
+}
+
+/// Where the cursor goes when a block insert (`I`, `A`, `c`) ends.
+#[derive(Debug, Clone, Copy)]
+enum BlockReturn {
+    /// `(line, char column)`: the block's top-left corner (`I`, `A`).
+    Corner(usize, usize),
+    /// Stay on the first line's cursor (`c`).
+    First,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +104,11 @@ pub struct VimEngine {
     replay_depth: usize,
     last_visual_lines: Option<(usize, usize)>,
     insert_reg_pending: bool,
+    /// Visual-Block anchor (char offset); the head is the primary head.
+    block_anchor: usize,
+    /// Visual-Block extends to the end of every line (`$`).
+    block_dollar: bool,
+    block_return: Option<BlockReturn>,
 }
 
 impl Default for VimEngine {
@@ -103,6 +147,9 @@ impl VimEngine {
             replay_depth: 0,
             last_visual_lines: None,
             insert_reg_pending: false,
+            block_anchor: 0,
+            block_dollar: false,
+            block_return: None,
         }
     }
 
@@ -116,7 +163,354 @@ impl VimEngine {
     }
 
     fn is_visual(&self) -> bool {
-        matches!(self.mode, Mode::Visual | Mode::VisualLine)
+        matches!(self.mode, Mode::Visual | Mode::VisualLine | Mode::VisualBlock)
+    }
+
+    // ------------------------------------------------------------------
+    // Visual-Block mode
+    // ------------------------------------------------------------------
+
+    /// `(top line, bottom line, left column, right column)` of the block,
+    /// in visual (tab-expanded) columns, right inclusive.
+    fn block_bounds(&self, ctx: &EditCtx) -> (usize, usize, usize, usize) {
+        let rope = ctx.doc.rope();
+        let tw = ctx.settings.tab_width;
+        let len = rope.len_chars();
+        let a = self.block_anchor.min(len);
+        let h = ctx.sel.primary().head.min(len);
+        let (al, hl) = (rope.char_to_line(a), rope.char_to_line(h));
+        let (av, hv) = (text::visual_col(rope, a, tw), text::visual_col(rope, h, tw));
+        (al.min(hl), al.max(hl), av.min(hv), av.max(hv))
+    }
+
+    fn block_spans(&self, ctx: &EditCtx) -> Vec<BlockSpan> {
+        let (top, bot, left, right) = self.block_bounds(ctx);
+        let rope = ctx.doc.rope();
+        let tw = ctx.settings.tab_width;
+        (top..=bot)
+            .map(|line| {
+                let le = text::line_end(rope, line);
+                let width = text::visual_col(rope, le, tw);
+                let start = text::pos_at_visual_col(rope, line, left, tw);
+                let end =
+                    if self.block_dollar { le } else { (text::pos_at_visual_col(rope, line, right, tw) + 1).min(le) };
+                BlockSpan { line, start, end: end.max(start), short: width < left }
+            })
+            .collect()
+    }
+
+    /// Rebuild the selection (one range per line) from the block anchor and
+    /// the primary head.
+    fn sync_block(&self, ctx: &mut EditCtx) {
+        let head = ctx.sel.primary().head.min(ctx.len());
+        let hl = ctx.doc.rope().char_to_line(head);
+        let mut ranges = Vec::new();
+        let mut primary = 0;
+        for s in self.block_spans(ctx) {
+            if s.line == hl {
+                primary = ranges.len();
+                let other = if s.end <= s.start {
+                    head
+                } else if head <= s.start {
+                    s.end - 1
+                } else {
+                    s.start
+                };
+                ranges.push(Range::new(other, head));
+            } else if s.end > s.start {
+                ranges.push(Range::new(s.start, s.end - 1));
+            }
+        }
+        *ctx.sel = Selection::new(ranges, primary);
+    }
+
+    /// Clamp a position to the last char of its line (Normal-mode rule).
+    fn clamp_to_line(ctx: &EditCtx, pos: usize) -> usize {
+        let rope = ctx.doc.rope();
+        let pos = pos.min(rope.len_chars());
+        let line = rope.char_to_line(pos);
+        let (ls, le) = (text::line_start(rope, line), text::line_end(rope, line));
+        if pos >= le && le > ls { le - 1 } else { pos }
+    }
+
+    /// Leave any Visual mode, remembering the area for `'<` / `'>` / `gv`.
+    fn exit_visual(&mut self, ctx: &mut EditCtx) {
+        self.remember_visual(ctx);
+        if self.mode == Mode::VisualBlock {
+            *ctx.sel = Selection::point(ctx.sel.primary().head);
+        } else {
+            ctx.sel.transform(|r| Range::point(r.head));
+        }
+        self.mode = Mode::Normal;
+    }
+
+    fn visual_region(&self, ctx: &EditCtx) -> Option<VisualRepeat> {
+        let rope = ctx.doc.rope();
+        let len = rope.len_chars();
+        let p = ctx.sel.primary();
+        let (a, b) = (rope.char_to_line(p.from().min(len)), rope.char_to_line(p.to().min(len)));
+        match self.mode {
+            Mode::Visual if a == b => Some(VisualRepeat::Chars { lines: 0, last: p.to() - p.from() }),
+            Mode::Visual => {
+                Some(VisualRepeat::Chars { lines: b - a, last: p.to().min(len) - text::line_start(rope, b) })
+            }
+            Mode::VisualLine => Some(VisualRepeat::Lines(b - a)),
+            Mode::VisualBlock => {
+                let (top, bot, left, right) = self.block_bounds(ctx);
+                Some(VisualRepeat::Block { lines: bot - top, width: right - left, dollar: self.block_dollar })
+            }
+            _ => None,
+        }
+    }
+
+    /// Select an area of the recorded size starting at the cursor (for `.`).
+    fn reselect(&mut self, v: VisualRepeat, ctx: &mut EditCtx) {
+        let rope = ctx.doc.rope().clone();
+        let tw = ctx.settings.tab_width;
+        let head = ctx.sel.primary().head.min(rope.len_chars());
+        let line = rope.char_to_line(head);
+        let last_line = text::line_count(&rope) - 1;
+        let at_col = |l: usize, col: usize| {
+            let ls = text::line_start(&rope, l);
+            ls + col.min(text::line_len(&rope, l).saturating_sub(1))
+        };
+        match v {
+            VisualRepeat::Chars { lines: 0, last } => {
+                let end = Self::clamp_to_line(ctx, head + last).max(head);
+                *ctx.sel = Selection::single(Range::new(head, end));
+                self.mode = Mode::Visual;
+            }
+            VisualRepeat::Chars { lines, last } => {
+                let end = at_col((line + lines).min(last_line), last);
+                *ctx.sel = Selection::single(Range::new(head, end));
+                self.mode = Mode::Visual;
+            }
+            VisualRepeat::Lines(n) => {
+                let end = text::line_start(&rope, (line + n).min(last_line));
+                *ctx.sel = Selection::single(Range::new(head, end));
+                self.mode = Mode::VisualLine;
+            }
+            VisualRepeat::Block { lines, width, dollar } => {
+                let l2 = (line + lines).min(last_line);
+                let col = text::visual_col(&rope, head, tw) + width;
+                let h2 = Self::clamp_to_line(ctx, text::pos_at_visual_col(&rope, l2, col, tw));
+                self.block_anchor = head;
+                self.block_dollar = dollar;
+                self.mode = Mode::VisualBlock;
+                *ctx.sel = Selection::point(h2);
+                self.sync_block(ctx);
+            }
+        }
+    }
+
+    fn block_operator(&mut self, op: Operator, target: Target, cmd: &Cmd, ctx: &mut EditCtx, fx: &mut Vec<Effect>) {
+        if target == (Target::VisualLines { eol: true }) {
+            self.block_dollar = true;
+        }
+        let spans = self.block_spans(ctx);
+        let top_left = spans[0].start;
+        if target == Target::Line || op == Operator::Comment {
+            // `S`, `R` and `gc` work on whole lines.
+            let rope = ctx.doc.rope();
+            let last = text::line_start(rope, spans[spans.len() - 1].line);
+            *ctx.sel = Selection::single(Range::new(top_left, last));
+            self.mode = Mode::VisualLine;
+            self.do_operator(op, target, cmd, ctx, fx);
+            return;
+        }
+        self.remember_visual(ctx);
+        self.mode = Mode::Normal;
+        *ctx.sticky_col = None;
+        let rope = ctx.doc.rope().clone();
+        let parts: Vec<String> = spans.iter().map(|s| rope.slice(s.start..s.end).to_string()).collect();
+        let value = RegisterValue { parts, linewise: false, blockwise: true };
+        // Undo restores a single cursor at the corner, not the block.
+        let corner = Selection::point(top_left);
+        *ctx.sel = corner.clone();
+        let apply = |ctx: &mut EditCtx, changes: Vec<Change>| {
+            let tx = Transaction::from_changes(changes);
+            *ctx.sel = ctx.doc.apply_with_selection(tx, &corner, corner.clone());
+        };
+        match op {
+            Operator::Yank => {
+                ctx.registers.yank(cmd.register, value);
+            }
+            Operator::Delete => {
+                ctx.registers.delete(cmd.register, value);
+                let changes =
+                    spans.iter().filter(|s| s.end > s.start).map(|s| Change::delete(s.start, s.end)).collect();
+                apply(ctx, changes);
+            }
+            Operator::Change => {
+                ctx.registers.delete(cmd.register, value);
+                let items: Vec<(Change, usize)> =
+                    spans.iter().filter(|s| !s.short).map(|s| (Change::delete(s.start, s.end), 0)).collect();
+                ctx.apply_with_cursors(items);
+                self.block_return = Some(BlockReturn::First);
+                self.enter_insert(ctx);
+            }
+            Operator::Indent | Operator::Dedent => {
+                let times = cmd.count1();
+                let tw = ctx.settings.tab_width.max(1);
+                let unit = ctx.indent_unit();
+                let mut changes = Vec::new();
+                for s in spans.iter().filter(|s| !s.short) {
+                    let le = text::line_end(&rope, s.line);
+                    if op == Operator::Indent {
+                        // Text from the first non-blank at or after the
+                        // block's left edge moves right.
+                        let mut p = s.start;
+                        while p < le && matches!(rope.char(p), ' ' | '\t') {
+                            p += 1;
+                        }
+                        if p < le {
+                            changes.push(Change::insert(p, unit.repeat(times)));
+                        }
+                    } else {
+                        // Remove whitespace that starts at the left edge.
+                        let (mut p, mut width) = (s.start, 0);
+                        while p < le && width < tw * times {
+                            match rope.char(p) {
+                                ' ' => width += 1,
+                                '\t' => width += tw,
+                                _ => break,
+                            }
+                            p += 1;
+                        }
+                        if p > s.start {
+                            changes.push(Change::delete(s.start, p));
+                        }
+                    }
+                }
+                apply(ctx, changes);
+            }
+            Operator::Upper | Operator::Lower | Operator::ToggleCase => {
+                let changes = spans
+                    .iter()
+                    .filter(|s| s.end > s.start)
+                    .map(|s| {
+                        let t = rope.slice(s.start..s.end).to_string();
+                        let new = match op {
+                            Operator::Upper => t.to_uppercase(),
+                            Operator::Lower => t.to_lowercase(),
+                            _ => toggle_case(&t),
+                        };
+                        Change::replace(s.start, s.end, new)
+                    })
+                    .collect();
+                apply(ctx, changes);
+            }
+            Operator::Comment => unreachable!("handled line-wise above"),
+        }
+    }
+
+    /// Visual `I` / `A`. In block mode the insert happens on every line of
+    /// the block (multi-cursor); `A` pads short lines with spaces.
+    fn visual_insert(&mut self, append: bool, ctx: &mut EditCtx) {
+        let rope = ctx.doc.rope().clone();
+        let len = rope.len_chars();
+        if self.mode != Mode::VisualBlock {
+            let p = ctx.sel.primary();
+            let line_mode = self.mode == Mode::VisualLine;
+            self.exit_visual(ctx);
+            let pos = match (append, line_mode) {
+                (false, false) => p.from(),
+                (false, true) => text::line_start(&rope, rope.char_to_line(p.from().min(len))),
+                (true, false) => p.to_inclusive_in(&rope),
+                (true, true) => text::line_end(&rope, rope.char_to_line(p.to().min(len))),
+            };
+            *ctx.sel = Selection::point(pos);
+            self.enter_insert(ctx);
+            return;
+        }
+        let tw = ctx.settings.tab_width;
+        let (_, _, _, right) = self.block_bounds(ctx);
+        let spans = self.block_spans(ctx);
+        let top = spans[0];
+        self.remember_visual(ctx);
+        let items: Vec<(Change, usize)> = spans
+            .iter()
+            .filter_map(|s| {
+                let le = text::line_end(&rope, s.line);
+                if !append {
+                    return (!s.short).then(|| (Change::insert(s.start, ""), 0));
+                }
+                if self.block_dollar {
+                    return Some((Change::insert(le, ""), 0));
+                }
+                let width = text::visual_col(&rope, le, tw);
+                if width <= right {
+                    let pad = " ".repeat(right + 1 - width);
+                    let n = pad.len();
+                    Some((Change::insert(le, pad), n))
+                } else {
+                    Some((Change::insert(s.end, ""), 0))
+                }
+            })
+            .collect();
+        self.mode = Mode::Normal;
+        *ctx.sticky_col = None;
+        *ctx.sel = Selection::point(top.start);
+        ctx.apply_with_cursors(items);
+        self.block_return = Some(BlockReturn::Corner(top.line, top.start - text::line_start(&rope, top.line)));
+        self.enter_insert(ctx);
+    }
+
+    /// Paste a block register as a rectangle at the cursor.
+    fn paste_block(&mut self, val: &RegisterValue, before: bool, n: usize, ctx: &mut EditCtx) {
+        let rope = ctx.doc.rope().clone();
+        let tw = ctx.settings.tab_width;
+        let len = rope.len_chars();
+        let head = ctx.sel.primary().head.min(len);
+        let line = rope.char_to_line(head);
+        let le = text::line_end(&rope, line);
+        let col = if !before && head < le {
+            text::visual_col(&rope, head + 1, tw)
+        } else {
+            text::visual_col(&rope, head, tw)
+        };
+        let w = |s: &str| s.chars().map(text::char_width).sum::<usize>();
+        let width = val.parts.iter().map(|p| w(p)).max().unwrap_or(0);
+        let last_line = text::line_count(&rope) - 1;
+        let mut changes = Vec::new();
+        let mut tail = String::new();
+        let mut cursor = head;
+        for (i, part) in val.parts.iter().enumerate() {
+            let pad = " ".repeat(width - w(part));
+            let mut chunk = String::new();
+            for k in 0..n {
+                chunk.push_str(part);
+                if k + 1 < n {
+                    chunk.push_str(&pad);
+                }
+            }
+            let l = line + i;
+            if l > last_line {
+                tail.push('\n');
+                tail.push_str(&" ".repeat(col));
+                tail.push_str(&chunk);
+                continue;
+            }
+            let lend = text::line_end(&rope, l);
+            let lw = text::visual_col(&rope, lend, tw);
+            let (at, prefix) = if lw < col {
+                (lend, " ".repeat(col - lw))
+            } else {
+                (text::pos_at_visual_col(&rope, l, col, tw), String::new())
+            };
+            if i == 0 {
+                cursor = at + prefix.len();
+            }
+            let suffix = if at < lend { pad } else { String::new() };
+            changes.push(Change::insert(at, format!("{prefix}{chunk}{suffix}")));
+        }
+        if !tail.is_empty() {
+            let end = text::line_end(&rope, last_line);
+            changes.push(Change::insert(end, tail));
+        }
+        let before_sel = ctx.sel.clone();
+        let tx = Transaction::from_changes(changes);
+        *ctx.sel = ctx.doc.apply_with_selection(tx, &before_sel, Selection::point(cursor));
     }
 
     // ------------------------------------------------------------------
@@ -152,7 +546,7 @@ impl VimEngine {
             if h >= le && le > ls {
                 h = le - 1;
             }
-            Range::point(h)
+            Range::point(text::grapheme_start(&rope, h))
         });
     }
 
@@ -232,7 +626,7 @@ impl VimEngine {
                 if primary {
                     *ctx.sticky_col = Some(usize::MAX);
                 }
-                if le > ls { le - 1 } else { ls }
+                if le > ls { text::grapheme_start(rope, le - 1) } else { ls }
             }
             Motion::LastNonBlank => {
                 let l = (line + n - 1).min(last_line);
@@ -299,6 +693,21 @@ impl VimEngine {
                 }
                 p
             }
+            Motion::Mark { name, exact } => {
+                let name = if name == '`' { '\'' } else { name };
+                if name.is_ascii_uppercase() {
+                    // Global marks are resolved by the front-end.
+                    return None;
+                }
+                let Some(p) = ctx.doc.mark(name) else {
+                    if primary {
+                        fx.push(Effect::Error("E20: Mark not set".into()));
+                    }
+                    return None;
+                };
+                let p = p.min(len);
+                if exact { p } else { text::first_non_blank(rope, rope.char_to_line(p)) }
+            }
             Motion::StarSearch { forward } => {
                 let (s, e) = mv::word_at(rope, pos).or_else(|| {
                     let le = text::line_end(rope, line);
@@ -318,13 +727,64 @@ impl VimEngine {
         Some(target)
     }
 
-    fn do_motion(&mut self, m: Motion, count: Option<usize>, ctx: &mut EditCtx, fx: &mut Vec<Effect>) {
+    /// A cursor movement command: handles jumps (jump list and `''`),
+    /// global marks and Visual-Block mode around [`Self::do_motion`].
+    fn move_cmd(&mut self, m: Motion, count: Option<usize>, ctx: &mut EditCtx, fx: &mut Vec<Effect>) {
+        let old = ctx.sel.primary().head;
+        if let Motion::Mark { name, exact } = m
+            && name.is_ascii_uppercase()
+        {
+            fx.push(Effect::PushJump(old));
+            fx.push(Effect::GotoGlobalMark { mark: name, exact });
+            return;
+        }
+        let fx_start = fx.len();
+        let moved = if self.mode == Mode::VisualBlock {
+            self.block_motion(m, count, ctx, fx)
+        } else {
+            self.do_motion(m, count, ctx, fx)
+        };
+        if m.is_jump() && moved {
+            ctx.doc.set_mark('\'', old);
+            fx.insert(fx_start, Effect::PushJump(old));
+        }
+    }
+
+    fn block_motion(&mut self, m: Motion, count: Option<usize>, ctx: &mut EditCtx, fx: &mut Vec<Effect>) -> bool {
+        let head = ctx.sel.primary().head;
+        let target = self.motion_target(ctx, head, m, count, false, true, fx);
+        let t = Self::clamp_to_line(ctx, target.unwrap_or(head));
+        let vertical = matches!(
+            m,
+            Motion::Up | Motion::Down | Motion::HalfPageDown | Motion::HalfPageUp | Motion::PageDown | Motion::PageUp
+        );
+        if m == Motion::LineEnd {
+            self.block_dollar = true;
+        } else if !vertical {
+            self.block_dollar = false;
+        }
+        if !vertical && m != Motion::LineEnd {
+            *ctx.sticky_col = None;
+        }
+        *ctx.sel = Selection::point(t);
+        self.sync_block(ctx);
+        target.is_some()
+    }
+
+    /// Move every cursor; returns whether the primary cursor's motion
+    /// succeeded.
+    fn do_motion(&mut self, m: Motion, count: Option<usize>, ctx: &mut EditCtx, fx: &mut Vec<Effect>) -> bool {
         let ranges: Vec<Range> = ctx.sel.ranges().to_vec();
         let primary = ctx.sel.primary_index();
         let visual = self.is_visual();
         let mut out = Vec::with_capacity(ranges.len());
+        let mut ok = false;
         for (i, r) in ranges.iter().enumerate() {
-            let t = self.motion_target(ctx, r.head, m, count, false, i == primary, fx).unwrap_or(r.head);
+            let target = self.motion_target(ctx, r.head, m, count, false, i == primary, fx);
+            if i == primary {
+                ok = target.is_some();
+            }
+            let t = target.unwrap_or(r.head);
             out.push(if visual { Range::new(r.anchor, t) } else { Range::point(t) });
         }
         *ctx.sel = Selection::new(out, primary);
@@ -341,6 +801,7 @@ impl VimEngine {
         if !keeps_sticky {
             *ctx.sticky_col = None;
         }
+        ok
     }
 
     // ------------------------------------------------------------------
@@ -371,7 +832,7 @@ impl VimEngine {
         };
         match target {
             Target::Line => Some(lines(line, (line + n - 1).min(last_line))),
-            Target::Visual => None,
+            Target::Visual | Target::VisualLines { .. } => None,
             Target::Object { kind, around } => {
                 let obj = match kind {
                     ObjKind::Word => to::word(&rope, head, false, around),
@@ -405,7 +866,11 @@ impl VimEngine {
                 }
                 let (lo, hi) = (head.min(t), head.max(t));
                 if m.inclusive() {
-                    let end = if text::char_at(&rope, hi) == Some('\n') { hi } else { (hi + 1).min(len) };
+                    let end = if text::char_at(&rope, hi) == Some('\n') {
+                        hi
+                    } else {
+                        text::next_grapheme(&rope, hi).min(len)
+                    };
                     return Some(OpRange { start: lo, end, linewise: false, head });
                 }
                 let mut end = hi;
@@ -451,24 +916,44 @@ impl VimEngine {
                         head: r.from(),
                     }
                 } else {
-                    OpRange { start: r.from(), end: r.to_inclusive(len), linewise: false, head: r.from() }
+                    OpRange { start: r.from(), end: r.to_inclusive_in(rope), linewise: false, head: r.from() }
                 }
             })
             .collect()
     }
 
-    fn remember_visual(&mut self, ctx: &EditCtx) {
+    /// Record the Visual area for `:'<,'>` and the `<` / `>` marks.
+    fn remember_visual(&mut self, ctx: &mut EditCtx) {
         let rope = ctx.doc.rope();
         let len = rope.len_chars();
         let p = ctx.sel.primary();
-        self.last_visual_lines = Some((rope.char_to_line(p.from().min(len)), rope.char_to_line(p.to().min(len))));
+        let (from, to) = if self.mode == Mode::VisualBlock {
+            let a = self.block_anchor.min(len);
+            (a.min(p.head), a.max(p.head))
+        } else {
+            (p.from().min(len), p.to().min(len))
+        };
+        let (a, b) = (rope.char_to_line(from), rope.char_to_line(to));
+        let (from, to) = if self.mode == Mode::VisualLine {
+            let le = text::line_end(rope, b);
+            (text::line_start(rope, a), if le > text::line_start(rope, b) { le - 1 } else { le })
+        } else {
+            (from, to)
+        };
+        self.last_visual_lines = Some((a, b));
+        ctx.doc.set_mark('<', from);
+        ctx.doc.set_mark('>', to);
     }
 
     fn do_operator(&mut self, op: Operator, target: Target, cmd: &Cmd, ctx: &mut EditCtx, fx: &mut Vec<Effect>) {
+        if self.mode == Mode::VisualBlock {
+            self.block_operator(op, target, cmd, ctx, fx);
+            return;
+        }
         let visual = self.is_visual();
         let ranges: Vec<OpRange> = if visual {
             self.remember_visual(ctx);
-            self.visual_ranges(ctx, target == Target::Line)
+            self.visual_ranges(ctx, matches!(target, Target::Line | Target::VisualLines { .. }))
         } else {
             let heads: Vec<usize> = ctx.sel.ranges().iter().map(|r| r.head).collect();
             let primary = ctx.sel.primary_index();
@@ -508,7 +993,7 @@ impl VimEngine {
             Operator::Yank => {
                 let parts: Vec<String> = ranges.iter().map(|r| rope.slice(r.start..r.end).to_string()).collect();
                 let nlines: usize = parts.iter().map(|p| p.matches('\n').count()).sum();
-                ctx.registers.yank(register, RegisterValue { parts, linewise });
+                ctx.registers.yank(register, RegisterValue { parts, linewise, blockwise: false });
                 let cursors: Vec<Range> = ranges
                     .iter()
                     .map(|r| {
@@ -559,7 +1044,7 @@ impl VimEngine {
                     parts.push(t);
                     items.push((Change::delete(s, e), 0));
                 }
-                ctx.registers.delete(register, RegisterValue { parts, linewise });
+                ctx.registers.delete(register, RegisterValue { parts, linewise, blockwise: false });
                 ctx.apply_with_cursors(items);
                 if op == Operator::Delete {
                     if linewise {
@@ -596,6 +1081,29 @@ impl VimEngine {
                     })
                     .collect();
                 ctx.apply_with_cursors(items);
+            }
+            Operator::Comment => {
+                let spans: Vec<(usize, usize)> = ranges
+                    .iter()
+                    .map(|r| (rope.char_to_line(r.start), rope.char_to_line(r.end.saturating_sub(1).max(r.start))))
+                    .collect();
+                // The cursor stays put when it is on the first line, else it
+                // goes to the first line of the range (like other operators).
+                let cursors: Vec<Range> = ranges
+                    .iter()
+                    .map(|r| {
+                        let first = rope.char_to_line(r.start);
+                        if rope.char_to_line(r.head.min(len)) == first {
+                            Range::point(r.head)
+                        } else {
+                            Range::point(text::first_non_blank(&rope, first))
+                        }
+                    })
+                    .collect();
+                *ctx.sel = Selection::new(cursors, primary);
+                if let Err(e) = ops::toggle_comment(ctx, &spans) {
+                    fx.push(Effect::Message(e.into()));
+                }
             }
         }
     }
@@ -646,8 +1154,17 @@ impl VimEngine {
         let ranges = ctx.sel.ranges().to_vec();
         let per_cursor = ranges.len() > 1 && val.parts.len() == ranges.len();
 
+        if val.blockwise && !self.is_visual() && ranges.len() == 1 {
+            self.paste_block(&val, before, n, ctx);
+            return;
+        }
+
         if self.is_visual() {
             // Replace the selection with the register contents.
+            let block = self.mode == Mode::VisualBlock;
+            if block {
+                self.remember_visual(ctx);
+            }
             let force_lines = false;
             let vr = self.visual_ranges(ctx, force_lines);
             let line_sel = self.mode == Mode::VisualLine;
@@ -666,9 +1183,16 @@ impl VimEngine {
                     let off = if val.linewise || t.contains('\n') { 0 } else { t.chars().count().saturating_sub(1) };
                     (Change::replace(r.start, r.end, t), off)
                 })
-                .collect();
-            ctx.registers.delete(None, RegisterValue { parts: deleted, linewise: line_sel });
+                .collect::<Vec<_>>();
+            ctx.registers.delete(None, RegisterValue { parts: deleted, linewise: line_sel, blockwise: false });
+            if block && let Some(first) = vr.first() {
+                *ctx.sel = Selection::point(first.start);
+            }
             ctx.apply_with_cursors(items);
+            if block {
+                let first = ctx.sel.ranges()[0];
+                *ctx.sel = Selection::single(first);
+            }
             self.mode = Mode::Normal;
             return;
         }
@@ -715,7 +1239,14 @@ impl VimEngine {
         let rope = ctx.doc.rope().clone();
         let last_line = text::line_count(&rope) - 1;
         let mut spans: Vec<(usize, usize)> = Vec::new();
+        if self.mode == Mode::VisualBlock {
+            let (top, bot, _, _) = self.block_bounds(ctx);
+            self.remember_visual(ctx);
+            *ctx.sel = Selection::single(Range::new(text::line_start(&rope, top), text::line_start(&rope, bot)));
+            self.mode = Mode::Visual;
+        }
         if self.is_visual() {
+            self.remember_visual(ctx);
             for r in ctx.sel.ranges() {
                 let a = rope.char_to_line(r.from());
                 let b = rope.char_to_line(r.to().min(rope.len_chars())).max(a + 1);
@@ -773,7 +1304,21 @@ impl VimEngine {
     fn replace_char(&mut self, c: char, n: usize, ctx: &mut EditCtx) {
         let rope = ctx.doc.rope().clone();
         let len = rope.len_chars();
+        if self.mode == Mode::VisualBlock {
+            let spans = self.block_spans(ctx);
+            self.remember_visual(ctx);
+            let items: Vec<Change> = spans
+                .iter()
+                .filter(|s| s.end > s.start)
+                .map(|s| Change::replace(s.start, s.end, c.to_string().repeat(s.end - s.start)))
+                .collect();
+            let corner = Selection::point(spans[0].start);
+            *ctx.sel = ctx.doc.apply_with_selection(Transaction::from_changes(items), &corner, corner.clone());
+            self.mode = Mode::Normal;
+            return;
+        }
         if self.is_visual() {
+            self.remember_visual(ctx);
             let vr = self.visual_ranges(ctx, false);
             let items = vr
                 .iter()
@@ -868,6 +1413,9 @@ impl VimEngine {
     }
 
     fn select_object(&mut self, kind: ObjKind, around: bool, ctx: &mut EditCtx) {
+        if self.mode == Mode::VisualBlock {
+            return;
+        }
         let rope = ctx.doc.rope().clone();
         let mut linewise = false;
         ctx.sel.transform(|r| {
@@ -1005,6 +1553,10 @@ impl VimEngine {
                     }
                 }
                 let keys = parser::keys_with_prefix(cmd.register.or(lc.register), lc.count, &lc.body);
+                if let Some(v) = lc.visual {
+                    ctx.sel.collapse_to_primary();
+                    self.reselect(v, ctx);
+                }
                 self.dot_replaying = true;
                 self.replay_depth += 1;
                 for k in keys {
@@ -1014,30 +1566,39 @@ impl VimEngine {
                 self.replay_depth -= 1;
                 self.dot_replaying = false;
             }
-            Action::Visual | Action::VisualLine => {
-                let want = if a == Action::Visual { Mode::Visual } else { Mode::VisualLine };
+            Action::Visual | Action::VisualLine | Action::VisualBlock => {
+                let want = match a {
+                    Action::Visual => Mode::Visual,
+                    Action::VisualLine => Mode::VisualLine,
+                    _ => Mode::VisualBlock,
+                };
                 if self.mode == want {
-                    self.remember_visual(ctx);
-                    self.mode = Mode::Normal;
-                    ctx.sel.transform(|r| Range::point(r.head));
+                    self.exit_visual(ctx);
+                } else if want == Mode::VisualBlock {
+                    let p = ctx.sel.primary();
+                    self.block_anchor = if self.is_visual() { p.anchor } else { p.head };
+                    self.block_dollar = false;
+                    self.mode = Mode::VisualBlock;
+                    *ctx.sel = Selection::point(p.head);
+                    self.sync_block(ctx);
                 } else {
+                    if self.mode == Mode::VisualBlock {
+                        let head = ctx.sel.primary().head;
+                        *ctx.sel = Selection::single(Range::new(self.block_anchor, head));
+                    }
                     self.mode = want;
                 }
             }
             Action::Escape => {
                 if self.is_visual() {
-                    self.remember_visual(ctx);
-                    self.mode = Mode::Normal;
-                    ctx.sel.transform(|r| Range::point(r.head));
+                    self.exit_visual(ctx);
                 } else {
                     ctx.sel.collapse_to_primary();
                 }
             }
             Action::CommandLine => {
                 if self.is_visual() {
-                    self.remember_visual(ctx);
-                    self.mode = Mode::Normal;
-                    ctx.sel.transform(|r| Range::point(r.head));
+                    self.exit_visual(ctx);
                     fx.push(Effect::OpenCommandLine("'<,'>".into()));
                 } else if n > 1 {
                     fx.push(Effect::OpenCommandLine(format!(".,.+{}", n - 1)));
@@ -1045,7 +1606,26 @@ impl VimEngine {
                     fx.push(Effect::OpenCommandLine(String::new()));
                 }
             }
-            Action::Search { forward } => fx.push(Effect::OpenSearch { forward }),
+            Action::Search { forward } => {
+                // The search itself runs in the front-end; record the jump
+                // origin now (a cancelled search leaves the cursor here).
+                let head = ctx.sel.primary().head;
+                ctx.doc.set_mark('\'', head);
+                fx.push(Effect::PushJump(head));
+                fx.push(Effect::OpenSearch { forward });
+            }
+            Action::SetMark(c) => {
+                let head = ctx.sel.primary().head;
+                match c {
+                    'a'..='z' | '<' | '>' => ctx.doc.set_mark(c, head),
+                    '\'' | '`' => ctx.doc.set_mark('\'', head),
+                    'A'..='Z' => fx.push(Effect::SetGlobalMark { mark: c, pos: head }),
+                    _ => fx.push(Effect::Error("E191: Argument must be a letter or forward/backward quote".into())),
+                }
+            }
+            Action::JumpOlder => fx.push(Effect::JumpOlder(n)),
+            Action::JumpNewer => fx.push(Effect::JumpNewer(n)),
+            Action::VisualInsert { append } => self.visual_insert(append, ctx),
             Action::RecordMacro(r) => {
                 self.macro_rec = Some((r, Vec::new()));
             }
@@ -1059,6 +1639,8 @@ impl VimEngine {
             Action::Window(w) => fx.push(Effect::Window(w)),
             Action::NextTab => fx.push(Effect::NextTab),
             Action::PrevTab => fx.push(Effect::PrevTab),
+            Action::Fold(f) => fx.push(Effect::Fold(f)),
+            Action::Jump { target, forward } => fx.push(Effect::Jump { target, forward }),
             Action::GotoDefinition => fx.push(Effect::Lsp(LspRequest::Definition)),
             Action::References => fx.push(Effect::Lsp(LspRequest::References)),
             Action::Hover => fx.push(Effect::Lsp(LspRequest::Hover)),
@@ -1069,7 +1651,7 @@ impl VimEngine {
             Action::AddNextMatch => {
                 if self.is_visual() {
                     let p = ctx.sel.primary();
-                    let needle = rope.slice(p.from()..p.to_inclusive(len)).to_string();
+                    let needle = rope.slice(p.from()..p.to_inclusive_in(&rope)).to_string();
                     if !ops::add_next_occurrence(ctx, &needle, true) {
                         fx.push(Effect::Message("No more matches".into()));
                     }
@@ -1078,7 +1660,25 @@ impl VimEngine {
                     self.mode = Mode::Visual;
                 }
             }
+            Action::SwapEnds if self.mode == Mode::VisualBlock => {
+                let head = ctx.sel.primary().head;
+                *ctx.sel = Selection::point(self.block_anchor);
+                self.block_anchor = head;
+                self.sync_block(ctx);
+            }
             Action::SwapEnds => ctx.sel.transform(|r| Range::new(r.head, r.anchor)),
+            Action::SwapCorners if self.mode == Mode::VisualBlock => {
+                let tw = ctx.settings.tab_width;
+                let head = ctx.sel.primary().head;
+                let anchor = self.block_anchor.min(len);
+                let (hl, al) = (rope.char_to_line(head), rope.char_to_line(anchor));
+                let (hv, av) = (text::visual_col(&rope, head, tw), text::visual_col(&rope, anchor, tw));
+                self.block_anchor = Self::clamp_to_line(ctx, text::pos_at_visual_col(&rope, al, hv, tw));
+                let new_head = Self::clamp_to_line(ctx, text::pos_at_visual_col(&rope, hl, av, tw));
+                *ctx.sel = Selection::point(new_head);
+                self.sync_block(ctx);
+            }
+            Action::SwapCorners => ctx.sel.transform(|r| Range::new(r.head, r.anchor)),
             Action::SelectObject { kind, around } => self.select_object(kind, around, ctx),
         }
     }
@@ -1101,24 +1701,25 @@ impl VimEngine {
                     | Action::ReplaceChar(_)
                     | Action::ToggleCaseChar
                     | Action::Increment(_)
+                    | Action::VisualInsert { .. }
             ),
         }
     }
 
     fn execute(&mut self, cmd: Cmd, keys: &[Key], ctx: &mut EditCtx, fx: &mut Vec<Effect>) {
-        let was_visual = self.is_visual();
         let change = Self::is_change(&cmd);
-        let record_dot = change && !was_visual && !self.dot_replaying;
+        let record_dot = change && !self.dot_replaying;
+        let visual = if record_dot { self.visual_region(ctx) } else { None };
         if change {
             self.open_group(ctx);
         }
         match cmd.kind {
-            CmdKind::Move(m) => self.do_motion(m, cmd.count, ctx, fx),
+            CmdKind::Move(m) => self.move_cmd(m, cmd.count, ctx, fx),
             CmdKind::Operate(op, target) => self.do_operator(op, target, &cmd, ctx, fx),
             CmdKind::Act(a) => self.do_action(a, &cmd, ctx, fx),
         }
         let (register, count, body) = parser::split_prefix(keys);
-        let rec = RecordedChange { register, count, body };
+        let rec = RecordedChange { register, count, body, visual };
         if change {
             if matches!(self.mode, Mode::Insert | Mode::Replace) {
                 if record_dot {
@@ -1163,6 +1764,18 @@ impl VimEngine {
         self.mode = Mode::Normal;
         let rope = ctx.doc.rope().clone();
         ctx.sel.transform(|r| Range::point(mv::left(&rope, r.head, 1)));
+        match self.block_return.take() {
+            Some(BlockReturn::Corner(line, col)) => {
+                let line = line.min(text::line_count(&rope) - 1);
+                let pos = text::line_start(&rope, line) + col.min(text::line_len(&rope, line));
+                *ctx.sel = Selection::point(pos);
+            }
+            Some(BlockReturn::First) => {
+                let first = ctx.sel.ranges()[0];
+                *ctx.sel = Selection::single(first);
+            }
+            None => {}
+        }
         Self::clamp_normal(ctx);
         self.close_group(ctx);
         if let Some(rec) = self.change_rec.take() {
@@ -1301,6 +1914,7 @@ impl InputEngine for VimEngine {
             Mode::Replace => "REPLACE",
             Mode::Visual => "VISUAL",
             Mode::VisualLine => "V-LINE",
+            Mode::VisualBlock => "V-BLOCK",
         }
     }
 
@@ -1314,7 +1928,7 @@ impl InputEngine for VimEngine {
 
     fn selection_kind(&self) -> SelectionKind {
         match self.mode {
-            Mode::Visual => SelectionKind::Inclusive,
+            Mode::Visual | Mode::VisualBlock => SelectionKind::Inclusive,
             Mode::VisualLine => SelectionKind::Lines,
             _ => SelectionKind::CursorOnly,
         }
@@ -1336,10 +1950,7 @@ impl InputEngine for VimEngine {
                 self.insert_repeat = None;
                 self.leave_insert(ctx, &mut fx);
             }
-            Mode::Visual | Mode::VisualLine => {
-                self.mode = Mode::Normal;
-                ctx.sel.transform(|r| Range::point(r.head));
-            }
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.exit_visual(ctx),
             Mode::Normal => {}
         }
         self.close_group(ctx);
@@ -1355,7 +1966,7 @@ impl InputEngine for VimEngine {
                 self.leave_insert(ctx, &mut fx);
                 *ctx.sel = sel;
             }
-            if !self.is_visual() {
+            if !matches!(self.mode, Mode::Visual | Mode::VisualLine) {
                 self.mode = Mode::Visual;
             }
             Self::clamp_visual(ctx);
